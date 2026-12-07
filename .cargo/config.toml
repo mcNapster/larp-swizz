@@ -1,0 +1,12 @@
+[env]
+# Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
+# layer asks for none, and on Windows their set-up loads every module's
+# symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
+TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# The replacement shaders' sources (larp's translations of the title's own programs) are kept out of
+# this tree (docs/asset-policy.md): by default in `larp-shaders` beside this checkout, their files in
+# its `replace` folder. A LARP_SHADERS_DIR set in the environment wins over this.
+LARP_SHADERS_DIR = { value = "../larp-shaders", relative = true }
+
+[alias]
+xtask = "run --quiet --package xtask --"
