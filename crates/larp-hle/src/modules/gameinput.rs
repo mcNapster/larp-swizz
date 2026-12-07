@@ -203,7 +203,7 @@ pub(crate) fn keys_last() -> bool {
 pub(crate) fn prompt_key_caps() -> bool {
     match mnk::prompt_mode() {
         Some(_) if crate::prompts::choice() == crate::prompts::Choice::Keys => true,
-        Some(mnk::PromptMode::Keys) => true,
+        Some(mnk::PromptMode::Keys | mnk::PromptMode::Both) => true,
         Some(mnk::PromptMode::Auto) => keys_last(),
         Some(mnk::PromptMode::Pad) | None => false,
     }

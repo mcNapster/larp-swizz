@@ -23,7 +23,7 @@ use crate::prompts::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 
 /// A point in twips, y down, before it is rounded.
-type Twips = [f64; 2];
+pub(super) type Twips = [f64; 2];
 
 /// The middle of an icon's cell, where the key caps are drawn too.
 const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
@@ -172,7 +172,7 @@ fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
 }
 
 /// A circle of eight curves, clockwise when `filled`.
-fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
+pub(super) fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     const CURVES: u32 = 8;
     let step = TAU / f64::from(CURVES) * if filled { 1.0 } else { -1.0 };
     let reach = radius / (step / 2.0).cos();
@@ -328,7 +328,7 @@ fn touchpad_grown(middle: Twips, frame: f64, grow: f64) -> Contour<Twips> {
 }
 
 /// `contour` run the other way round: a filled outline becomes a hole.
-fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
+pub(super) fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
     // The points the edges run through, the start first and last.
     let mut points = vec![contour.start];
     points.extend(contour.edges.iter().map(|edge| match *edge {
@@ -357,7 +357,7 @@ fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
 /// (the outline drawn smaller by the band's width) as its hole. Drawn over
 /// the outline's own fill, it is that fill's edge in another colour, and
 /// nothing grows past the outline.
-fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
+pub(super) fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
     vec![outline, reversed(shrunk)]
 }
 
@@ -369,7 +369,7 @@ const TOUCHPAD_RING: f64 = 0.06;
 
 /// A filled box around `middle`, `half` its width and height, its corners
 /// rounded by `radius`; clockwise.
-fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
+pub(super) fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
     let [x, y] = middle;
     let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
     let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
@@ -452,15 +452,15 @@ fn arrow(middle: Twips, frame: f64, direction: PadControl) -> Contour<Twips> {
 }
 
 /// The left, top, right and bottom edges of a shape or of contours.
-type Room = [f64; 4];
+pub(super) type Room = [f64; 4];
 
-fn middle([left, top, right, bottom]: Room) -> Twips {
+pub(super) fn middle([left, top, right, bottom]: Room) -> Twips {
     [(left + right) / 2.0, (top + bottom) / 2.0]
 }
 
 /// The characters of `text` set in one row from `glyphs`, each its own
 /// contours, y down from the baseline; and the room they take.
-fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmPoint>>>, Room)> {
+pub(super) fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmPoint>>>, Room)> {
     let mut pen = 0.0;
     let mut characters = Vec::new();
     for character in text.chars() {
@@ -484,7 +484,7 @@ fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmP
 
 /// `text` from `glyphs`, as large as fits in `room` and centred in it,
 /// each character's contours apart.
-fn lettering(
+pub(super) fn lettering(
     text: &str,
     glyphs: &HashMap<char, Glyph>,
     room: Room,
@@ -504,7 +504,7 @@ fn lettering(
 
 // Every point lies near the title's own icons, so the conversion keeps it.
 #[expect(clippy::cast_possible_truncation, reason = "a position near one icon")]
-fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
+pub(super) fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
     contours
         .iter()
         .map(|contour| {
@@ -574,7 +574,7 @@ fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
 const READABLE: f64 = 96.0;
 
 /// A shape's room and the colour of its fill, when that is one colour.
-fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
+pub(super) fn look(movie: &Movie, shape: u16) -> Option<(Room, [u8; 4])> {
     let look = movie.shape_look(shape)?;
     let room = [look.low.x, look.low.y, look.high.x, look.high.y].map(f64::from);
     (room[2] > room[0] && room[3] > room[1]).then_some((room, look.rgba?))

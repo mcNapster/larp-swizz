@@ -26,6 +26,7 @@ mod font;
 #[cfg(windows)]
 pub mod hook;
 mod playstation;
+mod both;
 pub(crate) mod gfx;
 pub mod pad;
 mod image;
@@ -37,6 +38,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The title's own Xbox buttons with the bound key's cap beside each
+    /// (`Prompts = both`).
+    Both,
 }
 
 impl Style {
@@ -53,6 +57,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Both => both::both(movie, glyph),
         }
     }
 }
@@ -142,8 +147,13 @@ pub fn install_for(blake3_hex: &str, base: usize, playstation: bool) {
     };
     // SAFETY: `base` is the mapped, bound title of `BUILD`; called before
     // its threads start.
-    match unsafe { hook::install(&image::LoadedImage::at(base), offsets, Style::KeyCaps) } {
-        Ok(()) => tracing::info!("prompts: key caps for mouse and keyboard on"),
+    let style = if crate::modules::gameinput::mnk::prompt_mode() == Some(crate::modules::gameinput::mnk::PromptMode::Both) {
+        Style::Both
+    } else {
+        Style::KeyCaps
+    };
+    match unsafe { hook::install(&image::LoadedImage::at(base), offsets, style) } {
+        Ok(()) => tracing::info!(?style, "prompts: key caps for mouse and keyboard on"),
         Err(e) => tracing::warn!("prompts: key caps off: {e}"),
     }
 }

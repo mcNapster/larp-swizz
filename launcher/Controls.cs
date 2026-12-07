@@ -232,7 +232,7 @@ namespace Larp
             List("InvertY", "Invert Y", new string[] { "0", "1" }, new string[] { "Off", "On" }, "Swaps up and down for the 1:1 aim.");
             List("MenuMouse", "Menu cursor", new string[] { "1", "0" }, new string[] { "On (default)", "Off" },
                 "The cursor on the game's menus and map: hover selects, left click = A, right click = B, wheel = up/down; on the map drag to pan, wheel zooms, click sets a waypoint.");
-            List("Prompts", "Button prompts", new string[] { "keys", "pad", "auto" }, new string[] { "Your keys (default)", "Xbox buttons", "Automatic" },
+            List("Prompts", "Button prompts", new string[] { "keys", "pad", "auto", "both" }, new string[] { "Your keys (default)", "Xbox buttons", "Automatic", "Xbox buttons and your keys" },
                 "What the game's button prompts show while THE GAME tab's Controller button prompts is Automatic (there Xbox, PlayStation or Keyboard keys wins over this): your keys from here as key caps, the Xbox buttons (for a controller), or keys unless a controller button was pressed last when the game first loads its icons (about 8 s after start).");
             string[] locks = new string[13];
             locks[0] = "none";

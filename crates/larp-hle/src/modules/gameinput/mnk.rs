@@ -1319,6 +1319,9 @@ pub(crate) enum PromptMode {
     /// Key caps unless a pad's button was pressed last when the icon
     /// movie first loads.
     Auto,
+    /// The title's Xbox buttons with the bound key's cap beside each
+    /// (swizz), for playing with both.
+    Both,
 }
 
 impl PromptMode {
@@ -1327,6 +1330,7 @@ impl PromptMode {
             "keys" | "keyboard" | "on" | "1" => Some(Self::Keys),
             "pad" | "controller" | "xbox" | "off" | "0" => Some(Self::Pad),
             "auto" => Some(Self::Auto),
+            "both" => Some(Self::Both),
             _ => None,
         }
     }
