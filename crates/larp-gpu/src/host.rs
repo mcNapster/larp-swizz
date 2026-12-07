@@ -2015,12 +2015,11 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!(dynamic_depth_bias, "host shadow pipelines");
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
-        // `LARP_D3D12_BACKGROUND` changes it ([`background_processing`];
-        // larp-swizz).
+        // made or loaded) is turned off by default (larp-swizz): while those
+        // threads ran, the same shot took 1,000-1,200 ms a frame, and
+        // 830-950 ms from the moment they stopped (one run). Needs Windows'
+        // Developer Mode; `LARP_D3D12_BACKGROUND=on` leaves it to the runtime
+        // ([`background_processing`]).
         background_processing(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2909,17 +2908,20 @@ fn record_twin_copy(
     }
 }
 
-/// The runtime's background work, by `LARP_D3D12_BACKGROUND`: `off`
-/// (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`: the driver
-/// compiles no shader again in the background), `no-profiling`
+/// The runtime's background work, by `LARP_D3D12_BACKGROUND`: `off`, the
+/// default (swizz) (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`:
+/// the driver compiles no shader again in the background), `no-profiling`
 /// (`DISABLE_PROFILING_BY_SYSTEM`: it keeps what it has, and measures for
-/// no more), anything else or unset: as the runtime has it. On Windows with an
+/// no more), `on` or anything else: as the runtime has it. Windows grants it
+/// only with Developer Mode on; without, the call is refused and logged, and
+/// nothing else changes. On Windows with an
 /// NVIDIA driver the "D3D Background Thread"s ran NVIDIA's compiler
 /// (`nvgpucomp64.dll`) on about three cores, each over 90% busy, while the
 /// title drove through the city, every pipeline long made (one 20 s sample).
 fn background_processing(device: &ID3D12Device) {
-    let Ok(asked) = std::env::var("LARP_D3D12_BACKGROUND") else { return };
+    let asked = std::env::var("LARP_D3D12_BACKGROUND").unwrap_or_else(|_| "off".to_owned());
     let mode = match asked.trim() {
+        "on" | "default" => return,
         "off" => D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
         "no-profiling" => D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
         other => {
@@ -2932,7 +2934,11 @@ fn background_processing(device: &ID3D12Device) {
     });
     match set {
         Ok(()) => tracing::info!(mode = asked.trim(), "host device: the runtime's background work set"),
-        Err(e) => tracing::warn!(mode = asked.trim(), error = %e, "host device: the runtime's background work not set"),
+        Err(e) => tracing::warn!(
+            mode = asked.trim(),
+            error = %e,
+            "host device: the runtime's background work not set (Windows allows it with Developer Mode on: Settings, System, For developers)"
+        ),
     }
 }
 
