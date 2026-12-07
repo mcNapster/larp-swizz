@@ -246,17 +246,52 @@ pub(crate) fn record(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         list.OMSetRenderTargets(1, Some(&target), false, None);
+        let [left, width] = fit(size, plane);
         list.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
+            TopLeftX: left as f32,
             TopLeftY: 0.0,
-            Width: size[0] as f32,
+            Width: width as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         }]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.RSSetScissorRects(&[RECT { left: left as i32, top: 0, right: (left + width) as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+/// Where a plane goes across a back buffer of `size`: `[left, width]`. A
+/// 16:9 plane (the title's interface) on an ultrawide back buffer is drawn
+/// at 16:9 in the middle, the scene showing at the sides; any other plane
+/// (the scene, at the back buffer's own size) covers all of it.
+fn fit(size: [u32; 2], plane: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: a live resource.
+    let desc = unsafe { plane.GetDesc() };
+    // 16:9 within 2% (a host copy may be padded, 3840x2176 for a 4K plane).
+    let aspect = if desc.Height > 0 { desc.Width as f32 / desc.Height as f32 } else { 0.0 };
+    let sixteen_nine = (aspect / (16.0 / 9.0) - 1.0).abs() < 0.02;
+    let ui_width = size[1] * 16 / 9;
+    // Wider than 16:9 by more than 1%.
+    let wide = u64::from(size[0]) * 100 > u64::from(ui_width) * 101;
+    static SAID: std::sync::Mutex<Vec<(u64, u32, [u32; 2])>> = std::sync::Mutex::new(Vec::new());
+    if wide {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (desc.Width, desc.Height, size);
+        if said.len() < 8 && !said.contains(&key) {
+            said.push(key);
+            tracing::info!(
+                plane = ?[desc.Width, u64::from(desc.Height)],
+                window = ?size,
+                fitted = sixteen_nine,
+                "present planes: a plane on an ultrawide back buffer (said once a size)"
+            );
+        }
+    }
+    if sixteen_nine && wide {
+        [(size[0] - ui_width) / 2, ui_width]
+    } else {
+        [0, size[0]]
+    }
 }

@@ -6,7 +6,9 @@ A personal build of [larp](https://github.com/larpcity/larp) (the Xbox Series co
 
 ## Download and play
 
-Grab **larp-build.zip** from the [Releases](../../releases) page, extract it anywhere and read `README.txt` inside. In short: right-click `play.ps1` and pick **Run with PowerShell**. If your game folder isn't `C:\Users\swizz\Desktop\gta`, edit `$GameDir` first.
+Grab **larp-build.zip** from the [Releases](../../releases) page, extract it anywhere and double-click **`play.cmd`**. The first time it looks for the game itself, or asks you for the game folder (the one with `game_scarlett_master.exe`), and remembers it. `play.ps1` is the same launcher written in PowerShell. `README.txt` inside the zip has the details.
+
+The launchers, the settings and the key bindings that ship in the zip are also in [`dist/`](dist).
 
 It's recommended to turn on Developer Mode in Windows 11 first (**Settings → System → For developers → Developer Mode**). That lets larp switch off the driver's background shader recompiling, which otherwise causes CPU heat and stutter.
 
@@ -40,6 +42,12 @@ It's recommended to turn on Developer Mode in Windows 11 first (**Settings → S
 
   The game's memory is read to tell where the player sits; this is ported from upstream larp's `vehicle.rs`.
 
+### Ultrawide (21:9 / 32:9)
+- Set `LARP_RESOLUTION=3440x1440` (or `2560x1080`, `5120x1440`); in `play.cmd`, remove the `rem ` in front of that line.
+- The 3D scene is drawn at the window's aspect: the game's display mode and its cameras' aspect are patched, and the 16:9 vertical field of view is kept, so the sides get wider. `LARP_ULTRAWIDE_FOV` scales it (0.5 to 2).
+- The interface stays 16:9 in the middle, and menu mouse clicks are mapped to it.
+- The game patches are found by signature. This part is ported from Max200012's [cnf-ultrawide](https://github.com/Max200012/cnf-ultrawide) (GPL-3.0).
+
 ## Build
 
 ```
@@ -50,4 +58,4 @@ Put the Agility SDK files (`D3D12\`), `nvngx_dlss.dll` and `streamline\` next to
 
 ## Credits and license
 
-All credit goes to the larp authors, the larpcity/larp contributors and RicerBoy's DropItLikeItsHot, whose fixes are ported here. Licensed under GPL-3.0-or-later, the same as larp (see `LICENSE`). The NVIDIA DLSS and Streamline files in the release are NVIDIA's.
+All credit goes to the larp authors, the larpcity/larp contributors and RicerBoy's DropItLikeItsHot and Max200012's cnf-ultrawide, whose work is ported here. Licensed under GPL-3.0-or-later, the same as larp (see `LICENSE`). The NVIDIA DLSS and Streamline files in the release are NVIDIA's.

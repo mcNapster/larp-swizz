@@ -15,6 +15,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod ultrawide;
 
 use std::path::PathBuf;
 

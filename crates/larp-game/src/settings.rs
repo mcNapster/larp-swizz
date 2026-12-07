@@ -232,6 +232,12 @@ pub const SETTINGS: &[Setting] = &[
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
+            // Ultrawide: the title's 3840x2160 mode is made this size and
+            // its cameras widened (`apps/larp` ultrawide.rs); the
+            // interface stays 16:9 in the middle.
+            c("3440x1440", size(3440, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("5120x1440", size(5120, 1440)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
