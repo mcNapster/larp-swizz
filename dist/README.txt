@@ -8,6 +8,7 @@ WHAT'S IN HERE
   settings.ini        our game settings (40 fps, DLSS Quality + 2x frame gen,
                       motion blur off, medium local shadows, 2 texture upgrades a frame)
   larp-bindings.ini   mouse & keyboard keys (GTA V style, keyboard driving on)
+  shader-replace\     larp's fixed shaders (required)
   D3D12\, streamline\, nvngx_dlss.dll   DirectX 12 Agility + NVIDIA DLSS files:
                       keep them next to larp.exe
 
