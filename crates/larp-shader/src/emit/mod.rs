@@ -315,7 +315,9 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL | bitcode::opt::HOIST, |n| n & (bitcode::opt::ALL | bitcode::opt::HOIST))
+    parsed.map_or(bitcode::opt::ALL | bitcode::opt::HOIST, |n| {
+        n & (bitcode::opt::ALL | bitcode::opt::HOIST | bitcode::opt::HOIST_ALL)
+    })
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

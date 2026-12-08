@@ -16,9 +16,11 @@
 //!   (`larp-bufahead`, below normal priority) that calls `crate::shadow::find`
 //!   for it, so the copy is made and stored exactly as a draw's fetch would
 //!   make it; the draw then finds it. Bounds: per frame at most
-//!   `LARP_BUFFER_AHEAD_FRAME_MB` (default 32) and `LARP_BUFFER_AHEAD_FRAME_N`
-//!   (default 32) copies made; while copies made ahead and not yet drawn
-//!   exceed `LARP_BUFFER_AHEAD_IDLE_MB` (default 128), nothing more is made
+//!   `LARP_BUFFER_AHEAD_FRAME_MB` (default 128) and `LARP_BUFFER_AHEAD_FRAME_N`
+//!   (default 256) copies made, the rest held for the next frame (swizz: they
+//!   were dropped, 32 and 32 the defaults); while copies made ahead and not
+//!   yet drawn exceed `LARP_BUFFER_AHEAD_IDLE_MB` (default 384, was 128),
+//!   nothing more is made
 //!   (they age out of the account after [`AGE_FRAMES`] frames as "never
 //!   drawn"; the copies themselves are let go by the copy table's own rules,
 //!   as any copy).
@@ -112,15 +114,15 @@ fn lead_ms() -> u64 {
 }
 fn frame_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_MB", 32))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_MB", 128))
 }
 fn frame_n() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_N", 32))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_FRAME_N", 256))
 }
 fn idle_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_IDLE_MB", 128))
+    *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_IDLE_MB", 384))
 }
 
 /// A range seen again after this long is handed over again (its copy may
@@ -319,9 +321,24 @@ fn worker() {
             (frame, frame_bytes, frame_count) = (now_frame, 0, 0);
         }
         age(now_frame);
-        if frame_bytes + len > frame_mb() << 20 || frame_count >= frame_n() {
-            add(C::SkipFrame, 1);
+        if frame_count == 0 && len > frame_mb() << 20 {
+            // Larger than a whole frame's bytes: dropped as before (held, it
+            // would hold the queue for ever).
             set_state(address, State::Skipped);
+            continue;
+        }
+        if frame_bytes + len > frame_mb() << 20 || frame_count >= frame_n() {
+            // (swizz) Held for the next frame, not dropped: a dropped range
+            // is made at its draw, on a recording thread, which is what the
+            // burst of a new area put into the frame (a drive: 6,795 in 5 s,
+            // the frame's preparing 30-85 ms). Its draw may come first and
+            // make it; the worker then finds it made, which is cheap.
+            add(C::SkipFrame, 1);
+            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_front((address, len));
+            let held = Instant::now();
+            while crate::frame::current() == frame && held.elapsed() < Duration::from_millis(100) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             continue;
         }
         if IDLE_BYTES.load(Relaxed) > idle_mb() << 20 {
@@ -481,7 +498,7 @@ fn line(exit: bool) {
     tracing::info!(
         "buffer ahead (LARP_BUFFER_AHEAD={}) {}: buffer view writes handed over {} ({:.1} MB), queue drops {}, notes \
          cleared {}; made ahead {} ({:.1} MB, {:.3} ms, longest {:.3} ms), found made already {} ({:.3} ms), no copy {}, \
-         skipped for the frame cap {} / the idle cap {}; made ahead and drawn {}, never drawn: aged {} / let go {}; not \
+         held for the frame cap {} / skipped for the idle cap {}; made ahead and drawn {}, never drawn: aged {} / let go {}; not \
          drawn yet now {} ({:.1} MB); DRAW FETCHES of 1 ms+ {} ({:.3} ms), lead from the record's write: none noted {}, \
          <1 ms {}, 1-5 {}, 5-20 {}, 20-100 {}, 100+ {}; covered (lead >= {} ms) {}; despite a hand-over: not finished {}, \
          skipped {}, another range {}, another copy {} (with the ahead one alive {}, must be zero); not handed {}; worker \

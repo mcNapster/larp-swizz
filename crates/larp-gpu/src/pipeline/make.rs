@@ -593,6 +593,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    crate::hitch::PIPE_WAITS.fetch_add(1, Ordering::Relaxed);
+    crate::hitch::PIPE_WAIT_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -853,6 +855,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
+    crate::hitch::PIPE_WAITS.fetch_add(1, Ordering::Relaxed);
+    crate::hitch::PIPE_WAIT_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1230,6 +1234,8 @@ fn run_with_frame_budget(
     let started = Instant::now();
     f(left);
     let waited = started.elapsed().min(left);
+    crate::hitch::PIPE_WAITS.fetch_add(1, Ordering::Relaxed);
+    crate::hitch::PIPE_WAIT_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.

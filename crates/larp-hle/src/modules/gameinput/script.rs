@@ -10,6 +10,7 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | g<seconds>s since the go file appeared (swizz)
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -18,7 +19,12 @@
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
-//! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
+//! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case).
+//!
+//! `go <path>` (swizz): the `g` steps wait until the file `<path>` exists,
+//! looked for every quarter second; it is then deleted and their seconds
+//! count from that moment. For a benchmark started once the game is loaded:
+//! `input script: go` and `input script: done` mark the run in the log. Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
 
@@ -53,6 +59,7 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    Go(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +99,12 @@ impl fmt::Display for What {
 }
 
 fn when(word: &str) -> Result<When, String> {
+    if let Some(go) = word.strip_prefix('g') {
+        return match when(go)? {
+            When::Seconds(d) => Ok(When::Go(d)),
+            _ => Err(format!("bad go time `{word}` (`g<seconds>s`)")),
+        };
+    }
     if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
@@ -152,19 +165,32 @@ fn what(words: &[&str]) -> Result<What, String> {
     })
 }
 
-/// The steps of a script, or the first bad line (from 1) and what is wrong.
-fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
+/// The steps of a script and its go file, or the first bad line (from 1)
+/// and what is wrong.
+fn parse(text: &str) -> Result<(Vec<Step>, Option<std::path::PathBuf>), (usize, String)> {
     let mut steps = Vec::new();
+    let mut go = None;
     for (i, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
             continue;
         };
+        if *first == "go" {
+            let path = line.trim_start().strip_prefix("go").unwrap_or_default().trim();
+            if path.is_empty() {
+                return Err((i + 1, "`go` needs a file path".into()));
+            }
+            go = Some(std::path::PathBuf::from(path));
+            continue;
+        }
         let step = when(first).and_then(|when| what(rest).map(|what| Step { when, what }));
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
-    Ok(steps)
+    if go.is_none() && steps.iter().any(|s| matches!(s.when, When::Go(_))) {
+        return Err((0, "`g` steps without a `go <path>` line".into()));
+    }
+    Ok((steps, go))
 }
 
 /// The host's input with the script's pad on host slot 0.
@@ -178,9 +204,28 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// The go file, while it has not appeared; when it did.
+    go_file: Option<std::path::PathBuf>,
+    go_at: Option<Instant>,
+    go_checked: Option<Instant>,
 }
 
 impl Scripted {
+    /// Looks for the go file, at most every quarter second.
+    fn check_go(&mut self, now: Instant) {
+        let Some(path) = &self.go_file else { return };
+        if self.go_checked.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(250)) {
+            return;
+        }
+        self.go_checked = Some(now);
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            tracing::info!(frame = larp_gpu::frame::current(), "input script: go");
+            self.go_at = Some(now);
+            self.go_file = None;
+        }
+    }
+
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
@@ -196,11 +241,14 @@ impl Scripted {
         if self.pending.is_empty() {
             return;
         }
+        self.check_go(now);
+        let go_at = self.go_at;
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::Go(at) => go_at.is_some_and(|g| now.saturating_duration_since(g) >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -221,6 +269,9 @@ impl Scripted {
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
+        }
+        if self.pending.is_empty() && self.go_at.is_some() {
+            tracing::info!(frame, "input script: done");
         }
     }
 
@@ -315,7 +366,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
         }
     };
     match parse(&text) {
-        Ok(steps) => {
+        Ok((steps, go_file)) => {
             let started = process_start();
             tracing::info!(
                 path = %path.display(),
@@ -331,6 +382,9 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                go_file,
+                go_at: None,
+                go_checked: None,
             })
         }
         Err((line, e)) => {

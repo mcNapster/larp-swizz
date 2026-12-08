@@ -18,14 +18,33 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **Hitches when driving into new areas** (2026-12-08, measured with `LARP_HITCH_LOG` on
+  15-30 minute drives): a burst of streamed textures was set up inside one frame
+  (`Host::texture_send`: 30-85 ms of preparing).
+  - `crates/larp-gpu/src/mips.rs` `premake`: the host textures of queued mip ops are made on a
+    worker as the ops are queued (1,000-2,600 a burst frame at ~12 us each had been made by
+    `Host::mips_send` on the submitting thread). `LARP_MIPS_PREMAKE=0` turns it off.
+  - `Host::mips_send`: the textures seen were searched linearly per op (quadratic in a burst);
+    now a hash map.
+  - `crates/larp-gpu/src/host.rs` `mirror_all`: a drain's mirrors made once per handle
+    (1,200-9,000 a burst frame). `LARP_MIRROR_THREADS` splits them over threads (default 1: 4
+    threads were slower, contending on the heap's locks).
+  - `crates/larp-gpu/src/bufahead.rs`: ranges over the frame cap are held for the next frame
+    instead of dropped; caps 256 copies / 128 MB a frame, 384 MB idle (were 32 / 32 / 128).
+  - Slow preparing frames: about 5.4 a minute (up to 85 ms) -> about 1 a minute (mostly 20-35 ms).
+- **`LARP_HITCH_LOG=<ms>`** (`crates/larp-gpu/src/hitch.rs`): a line per frame over `<ms>`
+  with its preparing stages (`submitzones`), `texture_send` parts, pipeline waits, copies and the
+  card's time per frame (`cardzones`, start and close stamps only), and a summary by cause.
+- **`LARP_INPUT_SCRIPT` `go <file>`** (`crates/larp-hle/src/modules/gameinput/script.rs`): `g`
+  steps count from the moment that file appears, for scripted benchmarks after loading.
 - **Shader optimization: loop hoisting** (`crates/larp-shader/src/emit/bitcode/opt.rs`, `HOIST`,
-  on by default). Instructions of a loop's header that have no effect (and reads of buffers the
-  program cannot change, such as the host's own descriptor tables) whose operands all come from
-  outside the loop move to the block that only enters the loop, so they run once instead of
+  on by default). Reads in a loop's header that have no effect (handles, constant buffer loads,
+  resource sizes, constant tables, and reads of buffers the program cannot change, such as the
+  host's own descriptor tables) whose operands all come from outside the loop move to the block that only enters the loop, so they run once instead of
   every pass. In the most expensive compute shader the descriptor lookups (two dependent reads
   plus a heap handle) left its loop: 1.67 -> 1.45 ms. Validated against all 19,054 shaders of
   the title with dxil.dll: the same validator results as without it. `LARP_SHADER_OPT=127`
-  turns it off. Changes the translator's sources, so the shader cache is rebuilt once.
+  turns it off; `511` (`HOIST_ALL`) lifts effect-free arithmetic too, as the first version did. Changes the translator's sources, so the shader cache is rebuilt once.
 - **Driver background recompiling off by default** (above).
 - **Lamp and car-light shadow blocks**: `0x2620618869072a85`
   (CS_RTConstantCostShadowsTileClassificationNormalCones) takes `Rule::WaveWide`

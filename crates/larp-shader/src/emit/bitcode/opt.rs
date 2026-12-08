@@ -73,6 +73,12 @@ pub const FIRST: u32 = 32;
 /// (`emit::shader_opt` adds it when `LARP_SHADER_OPT` is unset); a value
 /// without 128 leaves it out.
 pub const HOIST: u32 = 128;
+/// With [`HOIST`]: lift every effect-free value of the header, arithmetic
+/// included. Without it only the reads are lifted (handles, constant
+/// buffers, resource sizes, constant tables and [`FIXED`] reads): those
+/// are what cost the loop each time round, and arithmetic lifted out only
+/// keeps more registers alive across it.
+pub const HOIST_ALL: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -331,7 +337,7 @@ impl Module {
                 let mut lift = Vec::new();
                 for &i in &self.blocks[h].body.clone() {
                     let class = self.class(&effects, i);
-                    let movable = class == Effect::Pure
+                    let movable = (class == Effect::Pure && (passes & HOIST_ALL != 0 || self.lifted_read(i)))
                         || (class == Effect::Reads && self.fixed_read(i, every));
                     let mut invariant = movable;
                     if invariant {
@@ -824,6 +830,26 @@ impl Module {
             let name = name.strip_prefix("dx.op.").unwrap_or(name);
             name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
         })
+    }
+
+    /// [`HOIST`] without [`HOIST_ALL`]: whether the effect-free `i` is a
+    /// read worth lifting out of a loop: a handle, a constant buffer load,
+    /// a resource size, a load of a constant table (with its address), or
+    /// a field of one of these.
+    fn lifted_read(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Load(..) | Op::Gep(..) => true,
+            Op::Extract(v, ..) => matches!(*v, V::Inst(a) if matches!(self.insts[a as usize].op, Op::Call(..))),
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                name.starts_with("createHandle")
+                    || name.starts_with("annotateHandle")
+                    || name.starts_with("cbufferLoad")
+                    || name.starts_with("getDimensions")
+            }
+            _ => false,
+        }
     }
 
     /// [`FIXED`]: whether `i` reads a buffer the program cannot change:

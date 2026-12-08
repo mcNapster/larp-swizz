@@ -89,6 +89,8 @@ mod hostcaps;
 // `LARP_HOST_STALL=report`: host create and release calls timed (cnf-extras).
 #[allow(dead_code)] // report hooks on paths this tree has not wired
 mod hoststall;
+// `LARP_HITCH_LOG=<ms>`: what the layer did in each long frame (swizz).
+mod hitch;
 // `LARP_COPY_SLABS=report|verify|1`, `LARP_ONE_MAKER=report|1`: small host
 // copies from standing heaps; one maker per new copy (cnf-extras).
 mod copyslab;

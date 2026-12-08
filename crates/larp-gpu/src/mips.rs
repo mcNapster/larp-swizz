@@ -536,7 +536,64 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    let ops: Vec<Op> = ops.into_iter().collect();
+    premake(&ops);
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+}
+
+// ------------------------------------------------- textures made ahead (swizz)
+
+/// A texture an op will need, for [`premake`]'s worker.
+struct Wanted(Arc<Hosted>);
+// SAFETY: as `Op`: D3D12 resources are free-threaded, and `Hosted` is
+// shared between the title's threads and the submitting one already.
+unsafe impl Send for Wanted {}
+
+/// Whether the host textures of queued ops are made ahead on a worker
+/// (`LARP_MIPS_PREMAKE`, on unless `0`). A drive's burst of a new area
+/// queued 1,000-2,600 new textures in one submission, each made by
+/// `Host::mips_send` on the submitting thread (12 us each, 15-36 ms a
+/// frame). The worker makes them as the ops are queued; the send finds
+/// them made, or waits for the one being made (`Hosted::texture`'s
+/// once-only making).
+fn premake_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MIPS_PREMAKE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Hands the textures of `ops` not made yet to the worker.
+fn premake(ops: &[Op]) {
+    if !premake_on() {
+        return;
+    }
+    static SEND: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Wanted>>>> = std::sync::OnceLock::new();
+    let send = SEND.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Wanted>();
+        let spawned = std::thread::Builder::new().name("larp-mips-premake".into()).spawn(move || {
+            while let Ok(Wanted(hosted)) = rx.recv() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
+        });
+        match spawned {
+            Ok(_) => Some(Mutex::new(tx)),
+            Err(e) => {
+                tracing::warn!(error = %e, "mips: the worker that makes textures ahead was not started");
+                None
+            }
+        }
+    });
+    let Some(send) = send else { return };
+    let send = send.lock().unwrap_or_else(|e| e.into_inner());
+    for op in ops {
+        let hosted = match op {
+            Op::Upload { into, .. } => into,
+            Op::Copy { into, .. } => into,
+            Op::Shows { hosted, .. } => hosted,
+        };
+        if hosted.made().is_none() {
+            let _ = send.send(Wanted(hosted.clone()));
+        }
+    }
 }
 
 /// What waits for the submission about to start, in order.
@@ -1522,6 +1579,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
+    premake(&ops);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
@@ -1994,6 +2052,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
+            premake(&ops);
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);

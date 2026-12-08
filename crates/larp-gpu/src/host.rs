@@ -7032,11 +7032,17 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("texture_send");
+        let timed = crate::hitch::threshold_us().is_some();
+        let mut at = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number);
+        if timed {
+            at = crate::hitch::tex_part(0, at);
+        }
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
+            at = std::time::Instant::now();
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -7046,6 +7052,9 @@ impl Host {
                 crate::texevents::tried(handle);
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+        }
+        if timed {
+            at = crate::hitch::tex_part(5, at);
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
@@ -7063,6 +7072,9 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        if timed {
+            crate::hitch::tex_part(6, at);
+        }
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -7071,6 +7083,12 @@ impl Host {
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
+        }
+        let timed = crate::hitch::threshold_us().is_some();
+        let mut at = std::time::Instant::now();
+        if timed {
+            crate::hitch::TEX_N[1].fetch_add(drained.uploads.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            crate::hitch::TEX_N[5].fetch_add(drained.mirrors.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
@@ -7092,8 +7110,16 @@ impl Host {
                 .iter()
                 .map(|u| &*u.hosted)
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+                .filter_map(|h| {
+                    if timed && h.made().is_none() {
+                        crate::hitch::TEX_N[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Some((h, h.texture(crate::texevents::Maker::Drain)?))
+                })
                 .collect();
+            if timed {
+                at = crate::hitch::tex_part(1, at);
+            }
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
@@ -7153,12 +7179,19 @@ impl Host {
                 retire(buffer);
             }
         }
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+        if timed {
+            at = crate::hitch::tex_part(2, at);
+        }
+        mirror_all(&drained.mirrors);
+        if timed {
+            at = crate::hitch::tex_part(3, at);
         }
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
         for handle in drained.remakes {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
+        if timed {
+            crate::hitch::tex_part(4, at);
         }
     }
 
@@ -7185,22 +7218,38 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        if crate::hitch::threshold_us().is_some() {
+            crate::hitch::TEX_N[2].fetch_add(ops.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
         }
+        // (swizz) The textures seen so far by their `Hosted`'s address: a
+        // burst of a new area sends thousands of ops a submission, and a
+        // search of `seen` for each was quadratic.
+        let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let timed = crate::hitch::threshold_us().is_some();
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        let mut find = |seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>| -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = index.get(&key) {
                 return Some(i);
             }
+            let new = timed && hosted.made().is_none();
+            let began = std::time::Instant::now();
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+            if new {
+                crate::hitch::TEX_N[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::hitch::tex_part(7, began);
+            }
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             seen.push(Seen { hosted: hosted.clone(), texture, state });
+            index.insert(key, seen.len() - 1);
             Some(seen.len() - 1)
-        }
+        };
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
@@ -7313,12 +7362,19 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        let began = std::time::Instant::now();
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
+            if timed {
+                crate::hitch::TEX_N[4].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
+        }
+        if timed {
+            crate::hitch::tex_part(8, began);
         }
     }
 
@@ -13942,3 +13998,54 @@ fn pump() {
 pub(crate) mod wait_test_support;
 /// The frame meter's methods ([`Meter`]).
 mod meter;
+
+/// (swizz) Makes the host slots of a drain's `mirrors`, all before it
+/// returns: a burst of a new area brings thousands in one drain (a drive:
+/// 5-13 ms a frame on the submitting thread), so a large batch is split
+/// over a few scoped threads. Each slot is made under its own stripe of
+/// the heap's lock over the slots made (`HostHeap::make_from`), which the
+/// draws' recording threads take side by side already; a handle twice in
+/// the batch is made from its record as it is under that lock either way.
+/// `LARP_MIRROR_THREADS` (default 1, one thread: 4 made a drive's bursts
+/// slower, 157 ms of these makings over its slow frames became 297, the
+/// threads meeting on the heap's locks).
+///
+/// A handle more than once in the batch is made once: its slot is made
+/// from its record as it is at the making, so a second making of it in the
+/// same batch makes the same view.
+fn mirror_all(mirrors: &[u64]) {
+    let mut seen = std::collections::HashSet::with_capacity(mirrors.len());
+    let unique: Vec<u64> = mirrors.iter().copied().filter(|h| seen.insert(*h)).collect();
+    let mirrors = &unique[..];
+    const AT_LEAST: usize = 256;
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let threads = *THREADS.get_or_init(|| {
+        std::env::var("LARP_MIRROR_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 16)
+    });
+    if threads == 1 || mirrors.len() < AT_LEAST {
+        for &handle in mirrors {
+            crate::descriptor::mirror_now(handle);
+        }
+        return;
+    }
+    let chunk = mirrors.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut parts = mirrors.chunks(chunk);
+        let mine = parts.next();
+        for part in parts {
+            let spawned = std::thread::Builder::new().name("larp-mirrors".into()).spawn_scoped(scope, move || {
+                for &handle in part {
+                    crate::descriptor::mirror_now(handle);
+                }
+            });
+            if spawned.is_err() {
+                for &handle in part {
+                    crate::descriptor::mirror_now(handle);
+                }
+            }
+        }
+        for &handle in mine.unwrap_or_default() {
+            crate::descriptor::mirror_now(handle);
+        }
+    });
+}

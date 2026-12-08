@@ -112,7 +112,13 @@ pub(crate) fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || crate::hitch::threshold_us().is_some()
+}
+
+/// Whether lists take only their start and close, for the card's time per
+/// frame of the hitch log (`crate::hitch`), with no sums and no profiler.
+fn start_and_close_only() -> bool {
+    !times() && !larp_tracy::connected()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -287,13 +293,16 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = times() || larp_tracy::connected() || crate::hitch::threshold_us().is_some();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            m.stamps = stamps(if start_and_close_only() { 4 } else { limit() as u32 + 2 });
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
+        return;
+    }
+    if !m.marks.is_empty() && start_and_close_only() {
         return;
     }
     if m.marks.len() == limit() {
@@ -629,6 +638,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    crate::hitch::card_ticks(queue, t[m.closed - 1].saturating_sub(t[0]));
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that

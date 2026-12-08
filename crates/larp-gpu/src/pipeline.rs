@@ -987,6 +987,16 @@ pub(crate) mod host;
 /// NVIDIA static samplers made first in a fixed order (DelusionFix 1.5.2, after Darner and larpcity/larp #1858).
 pub(crate) mod samplers;
 mod make;
+
+/// Pipelines loaded or compiled since the start (`crate::hitch`).
+pub(crate) fn pipelines_made() -> u64 {
+    blobs::MADE.load(std::sync::atomic::Ordering::Relaxed) + blobs::LOADED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pipelines being made now (`crate::hitch`).
+pub(crate) fn being_made() -> u64 {
+    make::waiting()
+}
 pub mod precompile;
 
 /// Has the blobs' writer append to the lists of the title's creations

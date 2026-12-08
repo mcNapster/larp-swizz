@@ -60,8 +60,22 @@ impl Meter {
     /// Counts a presented frame.
     pub(super) fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
+        let before = self.presented.replace(now);
+        if let Some(before) = before {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        if crate::hitch::threshold_us().is_some() {
+            let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+            crate::hitch::frame(
+                before.map(|b| (now - b).as_micros() as u64),
+                crate::hitch::Totals {
+                    prep_us: load(&SUBMISSION_US[0]),
+                    gpu_us: load(&SUBMISSION_US[1]),
+                    back_us: load(&COPY_BACK[0]),
+                    back_bytes: load(&COPY_BACK[1]),
+                    copy_bytes: load(&PREPARING[1]),
+                },
+            );
         }
         crate::hoststall::frame(); // `LARP_HOST_STALL` (cnf-extras): its frame's counts
         crate::copyslab::frame(); // `LARP_COPY_SLABS`: per-frame counts, the worker's nudge
@@ -98,6 +112,7 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        crate::hitch::zeroed();
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;

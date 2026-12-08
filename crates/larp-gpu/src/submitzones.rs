@@ -87,6 +87,34 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// For the hitch log (`crate::hitch`): the stage of `Host::submit` this
+    /// thread is in and since when.
+    static TIMED: std::cell::Cell<Option<(usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The places, by `Place as usize`, for the hitch log.
+pub(crate) const PLACES: usize = 26;
+pub(crate) const NAMES: [&str; PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes", "flush", "snapshots",
+    "pieces_send", "texture_send", "small_send", "card_before", "execute", "after", "sync", "queue", "join",
+    "most", "land", "release", "present", "signal", "wait", "frame_wait",
+];
+/// Microseconds in each stage of `Host::submit` since the start (hitch
+/// log on only).
+pub(crate) static STAGE_US: [std::sync::atomic::AtomicU64; PLACES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PLACES];
+
+#[inline]
+fn timed() -> bool {
+    crate::hitch::threshold_us().is_some()
+}
+
+/// Ends the timed stage of this thread, if any, and begins `next`.
+fn retime(next: Option<usize>) {
+    let now = std::time::Instant::now();
+    if let Some((at, since)) = TIMED.replace(next.map(|n| (n, now))) {
+        STAGE_US[at].fetch_add(now.saturating_duration_since(since).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn of(place: Place) -> Zone {
@@ -129,30 +157,42 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// `Host::submit`'s guard ([`submission`]), timed for the hitch log.
+    sub: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, sub: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, sub: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let sub = timed();
+    if sub {
+        retime(Some(Place::Lock as usize));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, sub };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, sub }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        // (A submission's guard: its last timed stage ends. A place's
+        // guard inside one leaves the stage timing on; its time is the
+        // stage's.)
+        if self.sub {
+            retime(None);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +207,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if timed() && TIMED.get().is_some() {
+        retime(Some(place as usize));
+    }
     if !larp_tracy::ON {
         return;
     }
