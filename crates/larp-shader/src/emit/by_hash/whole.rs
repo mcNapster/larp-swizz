@@ -207,4 +207,11 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (2620618869072a85, 15 x 9
+    // groups over the 120 x 68 grid of 16 x 16-pixel tiles, one console wave an 8 x 8 block of
+    // tiles). It decides per tile whether the local shadow is traced or taken flat, builds the
+    // trace passes' tile lists and writes the per-light grid the light passes read. Without a
+    // rule each 8 x 4 half of the block decided for itself: flat 16 px blocks in horizontal
+    // bands in local lights' shadows. From GIMZZY V4.0.4's whole.rs (GPL-3.0-or-later).
+    (0x2620618869072a85, Rule::WaveWide),
 ]

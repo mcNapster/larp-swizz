@@ -27,6 +27,12 @@ Without it the call is refused and logged once, and the game runs as before.
   the title with dxil.dll: the same validator results as without it. `LARP_SHADER_OPT=127`
   turns it off. Changes the translator's sources, so the shader cache is rebuilt once.
 - **Driver background recompiling off by default** (above).
+- **Lamp and car-light shadow blocks**: `0x2620618869072a85`
+  (CS_RTConstantCostShadowsTileClassificationNormalCones) takes `Rule::WaveWide`
+  (`crates/larp-shader/src/emit/by_hash/whole.rs`, from GIMZZY V4.0.4).
+- **Reverb convolver**: upstream larp #1824's 1024-point real-FFT engine
+  (`crates/larp-hle/src/modules/dsp/fft.rs`, `dsp.rs` `conv`), the old engine kept as the
+  test reference (`matches_the_engine_it_replaced`, 1 to 40 partitions, < 1e-4).
 - **Render scale** 0.9 / 0.85 / 0.8 / 0.75 between DLAA and Quality (F10 menu, launcher);
   the launcher picks 0.8 on 20 GB+ cards (`crates/larp-game/src/settings.rs`, `launcher/`).
 - **Button prompts `Prompts = both`**: each Xbox button keeps the title's picture and gets the
