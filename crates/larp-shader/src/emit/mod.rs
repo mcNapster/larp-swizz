@@ -128,7 +128,7 @@ pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -202,6 +202,15 @@ const AMD: u32 = 0x1002;
 /// The host GPU's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel; 0 not known): set by
 /// `larp-gpu` when the host device is made, before the first translation.
 static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether this host's graphics stages add the host's zero to their user-data rows
+/// ([`USER_ZERO`] says why): on an NVIDIA card, unless `LARP_NV_USER_ZERO=0`. Part of the
+/// translation: the shader cache keys on it (and the switch is in [`crate::SWITCHES`]).
+pub fn nv_user_zero() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed) == 0x10DE
+        && !*OFF.get_or_init(|| std::env::var("LARP_NV_USER_ZERO").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// Tells the translator the host GPU's PCI vendor id, for the AMD switches below.
 pub fn set_host_vendor(id: u32) {

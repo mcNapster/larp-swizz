@@ -291,6 +291,10 @@ struct Lower<'a> {
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
+    /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+    /// being loaded (its own read adds no zero).
+    user_zero: Option<V>,
+    user_zero_loading: bool,
     user_reads: BTreeMap<u32, UserData>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
@@ -1871,6 +1875,8 @@ impl<'a> Lower<'a> {
             stale: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
+            user_zero: None,
+            user_zero_loading: false,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
             half_accesses: 0,
@@ -3157,6 +3163,22 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
+        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
+        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            row
+        } else {
+            let zero = match self.user_zero {
+                Some(z) => z,
+                None => {
+                    self.user_zero_loading = true;
+                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                    self.user_zero_loading = false;
+                    self.user_zero = Some(z);
+                    z
+                }
+            };
+            self.s.m.bin(entry, Bin::Add, row, zero)
+        };
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -14115,4 +14137,12 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`, [`super::nv_user_zero`]);
+/// compute programs and other GPUs read their rows as before. (Ported from larp-dilih 1.2.4,
+/// itself from larpcity/larp#2811 by cafeoh.)
+fn user_zero_wanted(stage: HwStage) -> bool {
+    super::nv_user_zero() && stage != HwStage::Cs
 }

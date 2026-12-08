@@ -77,6 +77,9 @@ fn build() -> &'static [u8; 32] {
         // in `SWITCHES` below see only what the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            // On NVIDIA, graphics stages add the host's zero to their user-data rows
+            // (`larp_shader::emit::USER_ZERO`).
+            u8::from(larp_shader::emit::nv_user_zero()),
             u8::from(larp_shader::emit::bvh_fences()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),

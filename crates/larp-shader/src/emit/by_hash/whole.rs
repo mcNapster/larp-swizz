@@ -213,5 +213,9 @@
     // trace passes' tile lists and writes the per-light grid the light passes read. Without a
     // rule each 8 x 4 half of the block decided for itself: flat 16 px blocks in horizontal
     // bands in local lights' shadows. From GIMZZY V4.0.4's whole.rs (GPL-3.0-or-later).
-    (0x2620618869072a85, Rule::WaveWide),
+    // (swizz, 2026-12-08) Left out again: on this build (RTX 4090, driver 621.47) the rule gave
+    // 16 px black squares and large dark areas in local lights' shadows that came and went with
+    // the camera's angle (a nightclub's lamps); with no rule the shadows were clean. A/B by
+    // `LARP_RULE_OFF=2620618869072a85` (`by_hash.rs` `rule_off`).
+    // (0x2620618869072a85, Rule::WaveWide),
 ]

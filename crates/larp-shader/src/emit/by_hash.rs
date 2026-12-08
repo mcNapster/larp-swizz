@@ -480,10 +480,12 @@ const TILED_SHADOW_PAIRS: &[u64] = &[
 /// form should lane pairs not translate).
 const TILED_SHADOW_PAIRS_KEEP_STRIPPED: u64 = 0x804b342cb4b9d1e9;
 
-/// `LARP_TILED_SHADOWS=pairs` (read once): [`TILED_SHADOW_PAIRS`] take lane pairs.
+/// [`TILED_SHADOW_PAIRS`] take lane pairs (read once): the default (swizz, 2026-12-08: the form
+/// with clean shadows on an RTX 4090 with the tile classifier's rule left out, `by_hash/whole.rs`);
+/// `LARP_TILED_SHADOWS=stripped` (or anything but `pairs`) gives the stripped form.
 fn tiled_shadow_pairs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TILED_SHADOWS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pairs")))
+    *ON.get_or_init(|| std::env::var("LARP_TILED_SHADOWS").map_or(true, |v| v.trim().eq_ignore_ascii_case("pairs")))
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -497,7 +499,28 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
+/// `LARP_RULE_OFF=<hash>[,<hash>...]` (swizz, for A/B tests): the programs named (16 hex
+/// digits, as in the tables) take no whole-program rule ([`WHOLE`], lane pairs): translated
+/// as with no entry. Their cache keys follow ([`rules_for`] reads [`rule_of`]), so naming or
+/// unnaming one retranslates that program only.
+fn rule_off(h: u64) -> bool {
+    static OFF: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| {
+        std::env::var("LARP_RULE_OFF")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|w| u64::from_str_radix(w.trim().trim_start_matches("0x").replace('_', "").as_str(), 16).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .contains(&h)
+}
+
 fn rule_of(h: u64) -> Option<Rule> {
+    if rule_off(h) {
+        return None;
+    }
     if tiled_shadow_pairs() && TILED_SHADOW_PAIRS.contains(&h) {
         return Some(Rule::LanePairs);
     }

@@ -46,9 +46,17 @@ Without it the call is refused and logged once, and the game runs as before.
   the title with dxil.dll: the same validator results as without it. `LARP_SHADER_OPT=127`
   turns it off; `511` (`HOIST_ALL`) lifts effect-free arithmetic too, as the first version did. Changes the translator's sources, so the shader cache is rebuilt once.
 - **Driver background recompiling off by default** (above).
-- **Lamp and car-light shadow blocks**: `0x2620618869072a85`
-  (CS_RTConstantCostShadowsTileClassificationNormalCones) takes `Rule::WaveWide`
-  (`crates/larp-shader/src/emit/by_hash/whole.rs`, from GIMZZY V4.0.4).
+- **Local-light shadows** (2026-12-08): GIMZZY's `Rule::WaveWide` for `0x2620618869072a85`
+  (CS_RTConstantCostShadowsTileClassificationNormalCones) is left out again
+  (`by_hash/whole.rs`): on an RTX 4090 / 621.47 it gave 16 px black squares and large dark areas
+  that followed the camera angle; without it the shadows were clean. The tiled shadow programs
+  take lane pairs by default (`by_hash.rs` `tiled_shadow_pairs`; `LARP_TILED_SHADOWS=stripped`
+  for the other form). `LARP_RULE_OFF=<hash>[,...]` (`by_hash.rs` `rule_off`) drops named
+  programs' whole-program rules for A/B tests (only their translations change).
+- **NVIDIA stale root constants** (2026-12-08): from larp-dilih 1.2.4 / larpcity/larp#2811 (cafeoh).
+  On NVIDIA, graphics stages add a host dword of 0 (`USER_ZERO`, `0x10a`) to every user-data row
+  (`lower.rs` `user_at`, `user_zero_wanted`), so the driver cannot fold the row; the shader cache
+  keys on it; `LARP_NV_USER_ZERO=0` turns it off.
 - **Reverb convolver**: upstream larp #1824's 1024-point real-FFT engine
   (`crates/larp-hle/src/modules/dsp/fft.rs`, `dsp.rs` `conv`), the old engine kept as the
   test reference (`matches_the_engine_it_replaced`, 1 to 40 partitions, < 1e-4).
