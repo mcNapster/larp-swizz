@@ -1,7 +1,8 @@
-# larp-dilih
+# Larp Swizz
 
-**Current version: 1.1** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
-work and community fixes ported in; `ISSUES.md` lists known issues.
+**Version 1.0** (2026-12-08). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+shadows and NVIDIA cards, plus fixes ported from larp-dilih and SHADDER. `SWIZZ.md` lists every
+change; `ISSUES.md` lists known issues.
 
 A compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. CREDITS.md names the projects it builds on.
@@ -9,6 +10,31 @@ files the user supplies. CREDITS.md names the projects it builds on.
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher.
+
+## Install and play
+
+1. Download `CNF-larp-swizz.zip` from the [latest release](../../releases/latest) and extract it
+   anywhere (not inside the game's folder).
+2. Recommended: turn on Windows Developer Mode, so the build can stop the graphics driver's
+   background shader recompiling (it costs frames while you drive).
+   - Windows 11: Settings > System > For developers > Developer Mode: On
+   - Windows 10: Settings > Update & Security > For developers > Developer mode
+3. Start `larpswizz.exe` and point it at the game's `game_scarlett_master.exe` once.
+4. Press Play. The first start compiles shaders on the loading screen (about 15-20 minutes);
+   later starts are quick.
+5. In game: F10 opens the settings menu (upscaler, frame generation, quality), F9 the
+   performance panel, F6 lets the mouse go.
+
+Your saves and settings stay in the extracted folder (`data\`). To update, extract a new
+release over the old folder.
+
+Requirements: Windows 10/11 x64 and an NVIDIA RTX card with a current driver (tested on an
+RTX 4090); AMD cards may work but are not tested here.
+
+### Known issue
+
+Smoke, fire and hydrant spray sometimes draw as flat ovals or dark blobs and flicker, more the
+more is burning. larp-dilih shows the same, so it is in the larp core; not fixed yet.
 
 ## Credits
 

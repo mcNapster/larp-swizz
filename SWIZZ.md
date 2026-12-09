@@ -1,4 +1,4 @@
-# larp-swizz: CNF fork
+# Larp Swizz 1.0
 
 CNF's larp source of 2026-12-07 with swizz's changes. The `main` branch holds the earlier
 fork of upstream larp; this branch is the CNF-based one. The built package is in the release
