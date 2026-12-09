@@ -23,7 +23,7 @@ namespace Larp
             int cut = text.IndexOf("\n\n", StringComparison.Ordinal);
             head = cut < 0 ? text : text.Substring(0, cut);
             body = cut < 0 ? "" : text.Substring(cut + 2);
-            Text = "larp-nerr";
+            Text = "Larp Swizz";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false; ShowIcon = false;
             ShowInTaskbar = !owned;

@@ -45,7 +45,7 @@ namespace Larp
             string root = Path.Combine(dir, "larp");
             Directory.CreateDirectory(Path.Combine(root, "bin", "mfg"));
             Directory.CreateDirectory(Path.Combine(root, "data", "7952987A", "saves"));
-            File.WriteAllText(Path.Combine(root, "larp-nerr.exe"), "old launcher");
+            File.WriteAllText(Path.Combine(root, "larpswizz.exe"), "old launcher");
             File.WriteAllText(Path.Combine(root, "bin", "larp.exe"), "old larp");
             File.WriteAllText(Path.Combine(root, "bin", "mfg", "MFGUnlocker.dll"), "mine");
             File.WriteAllText(Path.Combine(root, "options.ini"), "mine");
@@ -53,7 +53,7 @@ namespace Larp
             string zipPath = Path.Combine(dir, "p.zip");
             using (ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
             {
-                Add(zip, "larp\\larp-nerr.exe", "new launcher");
+                Add(zip, "larp\\larpswizz.exe", "new launcher");
                 Add(zip, "larp\\bin\\larp.exe", "new larp");
                 Add(zip, "larp\\bin\\launch.ps1", "new script");
                 Add(zip, "larp\\options.ini", "theirs");
@@ -62,9 +62,9 @@ namespace Larp
             }
             try
             {
-                string next = Updater.Install(root, zipPath, Path.Combine(root, "larp-nerr.exe"), new Version(2026, 12, 7, 1), p => { });
+                string next = Updater.Install(root, zipPath, Path.Combine(root, "larpswizz.exe"), new Version(2026, 12, 7, 1), p => { });
                 Check(next != null && File.ReadAllText(next) == "new launcher", "the new launcher is written and returned");
-                Check(File.ReadAllText(Path.Combine(root, "larp-nerr.old.exe")) == "old launcher", "the running launcher is moved aside");
+                Check(File.ReadAllText(Path.Combine(root, "larpswizz.old.exe")) == "old launcher", "the running launcher is moved aside");
                 Check(File.ReadAllText(Path.Combine(root, "bin", "larp.exe")) == "new larp", "larp.exe is replaced");
                 Check(File.ReadAllText(Path.Combine(root, "bin", "launch.ps1")) == "new script", "a new file is added");
                 Check(File.ReadAllText(Path.Combine(root, "options.ini")) == "mine", "options.ini is kept");
@@ -73,8 +73,8 @@ namespace Larp
                 Check(File.ReadAllText(Path.Combine(root, "data", "7952987A", "saves", "s1")) == "save", "saves are kept");
                 Check(File.ReadAllText(Path.Combine(root, "update-backup", "bin", "larp.exe")) == "old larp", "the replaced larp.exe is backed up");
                 Check(Updater.Installed(root) == new Version(2026, 12, 7, 1), "version.txt is the new version");
-                Updater.CleanUp(Path.Combine(root, "larp-nerr.exe"));
-                Check(!File.Exists(Path.Combine(root, "larp-nerr.old.exe")), "the old launcher is deleted at the next start");
+                Updater.CleanUp(Path.Combine(root, "larpswizz.exe"));
+                Check(!File.Exists(Path.Combine(root, "larpswizz.old.exe")), "the old launcher is deleted at the next start");
             }
             catch (Exception e) { fails++; Console.WriteLine("FAIL updater: install threw " + e.Message); }
             finally { try { Directory.Delete(dir, true); } catch (Exception) { } }

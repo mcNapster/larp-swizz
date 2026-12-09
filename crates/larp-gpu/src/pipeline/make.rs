@@ -130,7 +130,8 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        if let Some(why) = left_out(&self.shaders) {
+        let graphics = self.graphics.as_deref().or(self.base.as_ref().and_then(|b| b.graphics.as_deref()));
+        if let Some(why) = left_out(&self.shaders).or_else(|| blend_left_out(&self.shaders, graphics)) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -1613,6 +1614,36 @@ fn leave_out() -> &'static [String] {
             .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
             .collect()
     })
+}
+
+/// `LARP_LEAVE_OUT_BLEND=<lo>-<hi>` (hex, 0000-ffff): blended pipelines whose
+/// pixel shader's hash starts within the range are left out, to find a
+/// transparent effect's program by halving. Each left out pixel hash is
+/// written once to `left-out-blend.txt` beside the exe.
+fn blend_left_out(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> Option<&'static str> {
+    static RANGE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    let (lo, hi) = (*RANGE.get_or_init(|| {
+        let v = std::env::var("LARP_LEAVE_OUT_BLEND").ok()?;
+        let (a, b) = v.trim().split_once('-')?;
+        Some((u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?))
+    }))?;
+    if !graphics?.blends() {
+        return None;
+    }
+    let pixel = shaders.iter().find(|s| s.stage == "pixel")?;
+    let top = u32::from_str_radix(pixel.hash.get(..4)?, 16).ok()?;
+    if top < lo || top > hi {
+        return None;
+    }
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert(pixel.hash.clone()) {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::current_exe().map(|e| e.with_file_name("left-out-blend.txt")).unwrap_or_default()) {
+            let _ = writeln!(f, "{}", pixel.hash);
+        }
+    }
+    Some("blended, in LARP_LEAVE_OUT_BLEND")
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {

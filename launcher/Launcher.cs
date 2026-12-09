@@ -21,8 +21,8 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("larp-nerr launcher")]
-[assembly: AssemblyProduct("larp-nerr")]
+[assembly: AssemblyTitle("Larp Swizz launcher")]
+[assembly: AssemblyProduct("Larp Swizz")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("1.2.0.0")]
@@ -678,7 +678,7 @@ namespace Larp
 
         public MainForm(bool fromShortcut)
         {
-            Text = "larp-nerr";
+            Text = "Larp Swizz";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -687,7 +687,7 @@ namespace Larp
             // The sidebar (menu, tools, Play) at the left, the page in the middle, the help at the right.
             const int m = 20, sideW = 214, pad = 18, leftW = 536, gap = 14, helpW = 280, w = leftW - 2 * pad, top = 118;
             const int cx = m + sideW + gap, full = sideW + gap + leftW + gap + helpW;
-            Theme.Header(this, m, 14, full, "larp-nerr", "GTA VI on PC before GTA VI on PC?!");
+            Theme.Header(this, m, 14, full, "Larp Swizz", "GTA VI on PC before GTA VI on PC?!");
             Button logs = SideTool("Logs");
             Button zipLogs = SideTool("Zip logs");
             zipLogs.Click += delegate { ZipLogs(); };
@@ -902,7 +902,7 @@ namespace Larp
             ToolTip whole = new ToolTip();
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             shortcut.Click += delegate { status.Text = MakeShortcut(DesktopShortcut) ? "Shortcut dropped on the desktop: it starts the game straight away with the settings saved here. Respect +" : "WASTED: the shortcut could not be made."; };
-            shortcut.Enter += delegate { panel.Help.Set("Desktop shortcut", "Puts a shortcut on the desktop that starts the game straight away, without this window: it precompiles shaders when needed (on the loading screen) and then plays, with the settings saved here at that moment. Change a setting here later and the shortcut uses it. To open this launcher instead, run larp-nerr.exe itself, or hold Shift while opening the shortcut."); };
+            shortcut.Enter += delegate { panel.Help.Set("Desktop shortcut", "Puts a shortcut on the desktop that starts the game straight away, without this window: it precompiles shaders when needed (on the loading screen) and then plays, with the settings saved here at that moment. Change a setting here later and the shortcut uses it. To open this launcher instead, run larpswizz.exe itself, or hold Shift while opening the shortcut."); };
             heap.Click += delegate { ShaderHeap(); };
             lowEnd.Click += delegate
             {
@@ -1139,7 +1139,7 @@ namespace Larp
 
         static string DesktopShortcut
         {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "larp-nerr.lnk"); }
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "larpswizz.lnk"); }
         }
 
         // A shortcut at `path` that starts the game at once (`--play`, MainForm's quick start).
@@ -1151,7 +1151,7 @@ namespace Larp
                 link.SetPath(Application.ExecutablePath);
                 link.SetArguments("--play");
                 link.SetWorkingDirectory(here);
-                link.SetDescription("Play with larp-nerr's saved settings (hold Shift for the launcher)");
+                link.SetDescription("Play with Larp Swizz's saved settings (hold Shift for the launcher)");
                 ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(path, false);
                 return true;
             }
@@ -1246,7 +1246,7 @@ namespace Larp
             }
             updating = true;
             play.Enabled = updates.Enabled = false;
-            string zip = Path.Combine(Path.GetTempPath(), "larp-nerr-update", "package-" + u.Version + ".zip");
+            string zip = Path.Combine(Path.GetTempPath(), "larpswizz-update", "package-" + u.Version + ".zip");
             string launcher = Application.ExecutablePath;
             System.Threading.Thread t = new System.Threading.Thread(delegate()
             {
@@ -1278,7 +1278,7 @@ namespace Larp
                     }
                     catch (Exception)
                     {
-                        AskBox.Tell(this, "Update", "Updated to " + u.Version + ". Start larp-nerr.exe again to use the new launcher.");
+                        AskBox.Tell(this, "Update", "Updated to " + u.Version + ". Start larpswizz.exe again to use the new launcher.");
                     }
                 });
             });
@@ -1627,7 +1627,7 @@ namespace Larp
                 preloadFor = due ? Machine.DriverSignature() : null;
                 string problem = store.Get("mnk", "on") == "on" ? keysPage.Problem() : null;
                 status.Text = (due ? "LOADING... Full shader preload this start (first start or a new driver): a black screen for several minutes, then the game. "
-                        : "LOADING... larp-nerr is starting (the first start compiles shaders, about 15-20 minutes). ")
+                        : "LOADING... Larp Swizz is starting (the first start compiles shaders, about 15-20 minutes). ")
                     + (problem != null ? "Mouse and keys are off: bindings.ini " + problem + ". " : "")
                     + (settingsWritten ? "" : "The picture settings could not be written to settings.ini (" + settingsError + "): the game starts with F10's. ")
                     + "Log: " + logPath;
@@ -1756,7 +1756,7 @@ namespace Larp
                 try { Updater.CleanUp(Application.ExecutablePath); } catch (Exception) { }
                 if (!first)
                 {
-                    AskBox.Tell(null, "Already running", "larp-nerr is running already: its launcher, or the game it started.");
+                    AskBox.Tell(null, "Already running", "Larp Swizz is running already: its launcher, or the game it started.");
                     return;
                 }
                 Application.Run(new MainForm(play));

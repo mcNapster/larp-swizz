@@ -531,9 +531,16 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        // [`order_oldest`]: the lane whose first read is of the oldest batch
+        // (reads are numbered as submitted); else the one that has started the
+        // fewest bytes.
+        let oldest = order_oldest();
         let (_, _, id) = busy()
             .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
+            .filter_map(|(&id, l)| {
+                let seq = l.reads.front()?.0;
+                Some((if oldest { seq } else { l.clock }, seq, id))
+            })
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = staging_bytes(&lane.reads.front()?.1);
@@ -593,6 +600,17 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        // [`order_oldest`]: the reads between two status entries (a batch)
+        // start costliest first. They keep their numbers and are reordered
+        // only among themselves, so a lane's first read is still of its
+        // oldest batch and numbered below that batch's status entry.
+        let oldest = order_oldest();
+        let mut batch = lane.reads.len();
+        let costliest_first = |reads: &mut VecDeque<(u64, Request, Stamp, Option<Destination>)>, from: usize| {
+            if oldest && reads.len().saturating_sub(from) > 1 {
+                reads.make_contiguous()[from..].sort_by_key(|(_, r, ..)| std::cmp::Reverse(cost(r)));
+            }
+        };
         // Drained in place: the lane keeps its high-water capacity across
         // submissions instead of allocating anew each time (upstream #1984).
         for command in lane.unsubmitted.drain(..) {
@@ -603,12 +621,64 @@ impl Lanes {
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
+                    costliest_first(&mut lane.reads, batch);
+                    batch = lane.reads.len();
                 }
             }
         }
+        costliest_first(&mut lane.reads, batch);
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
+}
+
+/// `LARP_DSTORAGE_ORDER` (read once): in which order the workers start the
+/// reads of queues of one priority. `oldest` (the default): the oldest
+/// submitted batch first, and in each batch its costliest reads first
+/// ([`cost`]). `fair`: the queue that has started the fewest bytes first, as
+/// before.
+///
+/// Why (ported via SHADDER v9.0 from DropItLikeItsHot d0150b1d7, from
+/// ReVIctory f49e421 by zeex64): the title's queues are the slots of one batch
+/// ring, and it retires the ring in order (it asks the oldest batch whether it
+/// is done and stops at the first that is not), once or twice a frame. A batch
+/// done before an older one is not seen until that one is, and the next
+/// texture job list waits on the pages of a batch not seen done. Shared fairly
+/// between the batches in flight, the workers made every one of them finish
+/// late when they were all busy; oldest first finishes each in the ring's
+/// order, as soon as it can. The weighted round robin between priorities is
+/// kept.
+fn order_oldest() -> bool {
+    static OLDEST: OnceLock<bool> = OnceLock::new();
+    *OLDEST.get_or_init(|| {
+        let oldest = !matches!(std::env::var("LARP_DSTORAGE_ORDER").as_deref().map(str::trim), Ok("fair"));
+        tracing::info!(order = if oldest { "oldest" } else { "fair" }, "dstorage: read order (LARP_DSTORAGE_ORDER)");
+        oldest
+    })
+}
+
+/// What a read is thought to cost a worker, in nanoseconds, for the order of
+/// a batch's reads ([`order_oldest`]). The few multi-megabyte BC7 levels are
+/// what keep a batch running longest: started first, the batch's other reads
+/// run beside them instead of after.
+fn cost(request: &Request) -> u64 {
+    let options = request.options;
+    let read = if options & MEMORY_SOURCE != 0 { 0 } else { 2 * u64::from(request.source_size) + 50_000 };
+    // Picoseconds a byte out.
+    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
+        (0, true) => 1_200,
+        (0, false) => 0,
+        (bc, zlib) => {
+            let bc = match bc {
+                1 | 4 => 4_100,
+                3 | 5 => 4_500,
+                _ => 7_400,
+            };
+            // The zlib stage inflates the packed stream, smaller than the blocks.
+            bc + if zlib { 800 } else { 0 }
+        }
+    };
+    read + u64::from(request.destination_size) * per_byte / 1000
 }
 
 impl Lane {

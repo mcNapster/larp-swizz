@@ -1,7 +1,7 @@
-# Builds the launcher (launcher\*.cs) into target\launcher\larp-nerr.exe with the C# compiler of the
+# Builds the launcher (launcher\*.cs) into target\launcher\larpswizz.exe with the C# compiler of the
 # .NET Framework that Windows 10 and 11 have; nothing to install. From DILIH's scripts\build-launcher.ps1.
 #   .\scripts\build-launcher.ps1
-# The launcher starts larp.exe from its own folder or a bin folder beside it: copy larp-nerr.exe there
+# The launcher starts larp.exe from its own folder or a bin folder beside it: copy larpswizz.exe there
 # (into a package's bin\, beside larp.exe, or into the package's folder above bin\).
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -9,7 +9,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "No $csc (the .NET Framework 4 compiler)." }
 $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
-$exe = Join-Path $out 'larp-nerr.exe'
+$exe = Join-Path $out 'larpswizz.exe'
 & $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.IO.Compression.dll -r:System.IO.Compression.FileSystem.dll -r:System.Core.dll "-resource:$(Join-Path $repo 'launcher\fonts\TitanOne-Regular.ttf'),Larp.TitanOne.ttf" (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"

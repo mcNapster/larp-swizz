@@ -148,7 +148,7 @@ namespace Larp
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create(url);
             r.Timeout = timeout;
             r.ReadWriteTimeout = timeout;
-            r.UserAgent = "larp-nerr";
+            r.UserAgent = "larpswizz";
             r.AllowAutoRedirect = true;
             return r;
         }
@@ -216,8 +216,8 @@ namespace Larp
             foreach (ZipArchiveEntry e in zip.Entries)
             {
                 string name = e.FullName.Replace('\\', '/');
-                if (name.EndsWith("larp-nerr.exe", StringComparison.OrdinalIgnoreCase) && name.IndexOf('/') == name.LastIndexOf('/'))
-                    prefix = name.Substring(0, name.Length - "larp-nerr.exe".Length);
+                if (name.EndsWith("larpswizz.exe", StringComparison.OrdinalIgnoreCase) && name.IndexOf('/') == name.LastIndexOf('/'))
+                    prefix = name.Substring(0, name.Length - "larpswizz.exe".Length);
             }
             if (prefix == null) return null;
             foreach (ZipArchiveEntry e in zip.Entries)
@@ -234,7 +234,7 @@ namespace Larp
 
         // Writes the package in `zipPath` over the one at `root`, but for the player's files (Keep). The files it
         // replaces go to update-backup\ first and come back if a write fails. `launcher` is the running
-        // launcher's path: it is renamed to larp-nerr.old.exe before its new copy is written. Returns the new
+        // launcher's path: it is renamed to larpswizz.old.exe before its new copy is written. Returns the new
         // launcher's path (to start), or null when the package has none at that place.
         public static string Install(string root, string zipPath, string launcher, Version version, Action<int> progress)
         {
@@ -242,7 +242,7 @@ namespace Larp
             if (Directory.Exists(backup)) Directory.Delete(backup, true);
             Directory.CreateDirectory(backup);
             List<string> written = new List<string>(), saved = new List<string>();
-            string old = launcher != null ? Path.Combine(Path.GetDirectoryName(launcher), "larp-nerr.old.exe") : null;
+            string old = launcher != null ? Path.Combine(Path.GetDirectoryName(launcher), "larpswizz.old.exe") : null;
             bool movedLauncher = false;
             string newLauncher = null;
             try
@@ -250,7 +250,7 @@ namespace Larp
                 using (ZipArchive zip = ZipFile.OpenRead(zipPath))
                 {
                     List<KeyValuePair<string, ZipArchiveEntry>> files = Files(zip);
-                    if (files == null) throw new InvalidDataException("the download is not a larp package (no larp-nerr.exe and bin\\larp.exe)");
+                    if (files == null) throw new InvalidDataException("the download is not a larp package (no larpswizz.exe and bin\\larp.exe)");
                     int done = 0;
                     foreach (KeyValuePair<string, ZipArchiveEntry> f in files)
                     {
@@ -303,7 +303,7 @@ namespace Larp
         // At the start: the launcher an update replaced, deleted (it may still be ending: tried a few times).
         public static void CleanUp(string launcher)
         {
-            string old = Path.Combine(Path.GetDirectoryName(launcher), "larp-nerr.old.exe");
+            string old = Path.Combine(Path.GetDirectoryName(launcher), "larpswizz.old.exe");
             for (int i = 0; i < 20 && File.Exists(old); i++)
             {
                 try { File.Delete(old); }

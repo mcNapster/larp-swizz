@@ -407,6 +407,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, dynamic depth bias, root signature, heaps.
     host_pipeline: usize,
+    /// `LARP_BIND_FAST`: the pipelines the host list was told of.
+    noted: crate::bindfast::Noted,
     host_depth_bias: Option<[f32; 3]>,
     /// Graphics, compute.
     host_roots: [usize; 2],
@@ -2060,6 +2062,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            // (Keyed by the host list's number: a new list starts afresh.)
+            noted: _,
             host_depth_bias,
             host_roots,
             sent: _,
@@ -3042,10 +3046,12 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            if !crate::bindfast::on() || self.noted.first(list.id(), self.host_pipeline, root, &p.name) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         // Dynamic depth bias (DelusionFix): biased shadow pipelines share one
         // host pipeline, the bias set on the list.
         if let Some(bias) = p.depth_bias

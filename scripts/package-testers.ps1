@@ -1,6 +1,6 @@
 # The tester package of larp-dilih, in one command (from DILIH's scripts\package-testers.ps1). CNF's release
 # layout, so larp's testers find their way: bin\larp.exe and its runtime, configure.cmd / series-x.cmd /
-# series-s.cmd / options.ini (CNF's, package\), plus our larp-nerr.exe, README.txt (package\README.txt),
+# series-s.cmd / options.ini (CNF's, package\), plus our larpswizz.exe, README.txt (package\README.txt),
 # BUILD.txt (commit, date, what is in it), SOURCE-OFFER.txt (GPL-3.0 section 6(b): no source in the package),
 # LICENSE, CREDITS.md and licenses\ (package\licenses: the runtime's licence texts, SOURCES.txt says from where).
 # It goes into a folder outside the repository and its .zip; nothing is uploaded.
@@ -94,7 +94,7 @@ if (-not $VcRedist) {
 # The launcher and larp.exe, built in the checkout (the build also compiles the replacement shaders into
 # <checkout>\target\shader-replace).
 & (Join-Path $BuildDir 'scripts\build-launcher.ps1')
-$launcher = Join-Path $BuildDir 'target\launcher\larp-nerr.exe'
+$launcher = Join-Path $BuildDir 'target\launcher\larpswizz.exe'
 # Source paths in the program's messages: the checkout's as '.', the cargo registry's as '~'.
 $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$BuildDir=."
 Push-Location $BuildDir
@@ -185,7 +185,7 @@ $today = Get-Date
     ''
     "This package holds larp-dilih, built $($today.ToString('yyyy-MM-dd')) from commit $full ($Branch). It is"
     'larp by CNF (GPL-3.0) with changes by DropItLikeItsHot; CREDITS.md names every project it'
-    'comes from. bin\larp.exe and larp-nerr.exe are licensed under the GNU General Public License, version 3'
+    'comes from. bin\larp.exe and larpswizz.exe are licensed under the GNU General Public License, version 3'
     'or (at your option) any later version; the full text is in LICENSE.'
     ''
     'The source code is not included in this package. For at least three years from'
@@ -220,7 +220,7 @@ function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionI
 
 # Every file against the allowlist: no game data, no preview runtime, no cache, save or log.
 $allowed = @(
-    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-nerr\.exe)$'
+    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larpswizz\.exe)$'
     '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll)$'
     '^bin\\D3D12\\(D3D12Core|d3d12SDKLayers)\.dll$'
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'

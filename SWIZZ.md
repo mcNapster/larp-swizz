@@ -18,6 +18,23 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **Larp Swizz name** (2026-12-08): the launcher is `larpswizz.exe` (was `larp-nerr.exe`; its
+  settings stay in `%LOCALAPPDATA%\larp-nerr`), and the game window reads "Larp Swizz" with its
+  fps line. Update zips made from now on carry `larpswizz.exe`.
+- **DirectStorage oldest-first** (from SHADDER v9.0, `crates/larp-hle/src/modules/dstorage.rs`):
+  queued reads start by age across queues, each batch's reads costliest first;
+  `LARP_DSTORAGE_ORDER=fair` for the old order.
+- **Bind-fast** (from larp-dilih 1.2.4.2 via SHADDER v9.0, `crates/larp-gpu/src/bindfast.rs`):
+  a pipeline's binding is noted once per list instead of checked at each draw;
+  opt-in, `LARP_BIND_FAST=1`.
+- **DLSS reactive mask** (`crates/larp-gpu/src/dlss.rs`): the title's reactive mask is handed
+  to DLSS (`LARP_DLSS_REACTIVE=reactive|transparency|off`, default reactive).
+- **`LARP_LEAVE_OUT_BLEND=<lo>-<hi>`** (`pipeline/make.rs`): leaves out blended pipelines whose
+  pixel shader hash starts in that hex range, and lists them in `bin\left-out-blend.txt`, to
+  find a transparent effect's program by halving. Known issue it was made for: smoke, fire and
+  hydrant spray sometimes draw as flat ovals or dark blobs and flicker, worse with more of them;
+  the same in larp-dilih, so it is in the shared larp core and not yet found.
+
 - **Hitches when driving into new areas** (2026-12-08, measured with `LARP_HITCH_LOG` on
   15-30 minute drives): a burst of streamed textures was set up inside one frame
   (`Host::texture_send`: 30-85 ms of preparing).

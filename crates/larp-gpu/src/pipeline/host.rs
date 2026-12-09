@@ -151,6 +151,13 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Blending is on for any render target (the title's state).
+    pub(crate) fn blends(&self) -> bool {
+        let n = (self.targets.NumRenderTargets as usize).clamp(1, 8);
+        let per = self.blend.IndependentBlendEnable.as_bool();
+        (0..n).any(|i| self.blend.RenderTarget[if per { i } else { 0 }].BlendEnable.as_bool())
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///

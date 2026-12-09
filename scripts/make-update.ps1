@@ -32,12 +32,12 @@ function ConvertTo-Direct([string] $link) {
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 function Get-Name($entry) { $entry.FullName.Replace('\', '/') }
 
-# The zip's top folder (where larp-nerr.exe is) and the version its version.txt says ('' without one).
+# The zip's top folder (where larpswizz.exe is) and the version its version.txt says ('' without one).
 $z = [System.IO.Compression.ZipFile]::OpenRead($Zip)
 try {
-    $launcher = $z.Entries | Where-Object { (Get-Name $_) -match '^([^/]*/)?larp-nerr\.exe$' } | Select-Object -First 1
-    if (-not $launcher) { throw 'the zip has no larp-nerr.exe at its top (or in its top folder)' }
-    $prefix = (Get-Name $launcher) -replace 'larp-nerr\.exe$', ''
+    $launcher = $z.Entries | Where-Object { (Get-Name $_) -match '^([^/]*/)?larpswizz\.exe$' } | Select-Object -First 1
+    if (-not $launcher) { throw 'the zip has no larpswizz.exe at its top (or in its top folder)' }
+    $prefix = (Get-Name $launcher) -replace 'larpswizz\.exe$', ''
     if (-not ($z.Entries | Where-Object { (Get-Name $_) -ieq "${prefix}bin/larp.exe" })) { throw 'the zip has no bin\larp.exe' }
     $have = ''
     $entry = $z.Entries | Where-Object { (Get-Name $_) -ieq "${prefix}version.txt" } | Select-Object -First 1
@@ -67,7 +67,7 @@ if (-not $Url.StartsWith('https://')) { throw 'the zip link must be https://' }
 $hash = (Get-FileHash -Algorithm SHA256 $Zip).Hash.ToLowerInvariant()
 $size = (Get-Item $Zip).Length
 $lines = @(
-    '; larp-nerr update (scripts\make-update.ps1); the launcher checks the signature below.',
+    '; Larp Swizz update (scripts\make-update.ps1); the launcher checks the signature below.',
     "version = $v",
     "url = $Url",
     "sha256 = $hash",

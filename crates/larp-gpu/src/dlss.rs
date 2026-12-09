@@ -1472,6 +1472,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
+    // (swizz) The title's mask for the current frame's colour (`reactive_mask`).
+    let mask = reactive_mask().map(|offset| (resource(offset), read::<u32>(desc, offset + 0x28)));
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
@@ -1496,6 +1498,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
+        }
+        // The mask moved to a compute read for the evaluation where the
+        // title left it otherwise (as `crate::fsr::dispatch` moves it), and
+        // back after.
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        let mask = mask.filter(|(m, _)| !m.is_null() && crate::resource::host_side(*m).is_some());
+        let mask_moved = mask
+            .filter(|(_, state)| state & crate::ffx::STATE_COMPUTE_READ == 0)
+            .map(|(m, state)| (m as usize, crate::fsr::legacy_state(state)));
+        if let Some((m, from)) = mask_moved {
+            crate::barriers::title_transition(list, m, u32::MAX, from, NON_PIXEL_SHADER_RESOURCE);
+        }
+        let mask_host = mask.and_then(|(m, _)| input(list, m));
+        if mask.is_some() {
+            MASKED.fetch_add(u64::from(mask_host.is_some()), Relaxed);
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
@@ -1596,6 +1613,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 map.set_pointer(c"ViewToClipMatrix", to_clip.as_mut_ptr().cast());
             }
             map.set_resource(c"Color", color);
+            // Where the title's mask says so, the current frame's colour over the history.
+            map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_host.unwrap_or(std::ptr::null_mut()));
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
@@ -1616,6 +1635,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some((m, from)) = mask_moved {
+            crate::barriers::title_transition(list, m, u32::MAX, NON_PIXEL_SHADER_RESOURCE, from);
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1835,4 +1857,36 @@ mod tests {
         assert_eq!(pick(FSR, none), OWN);
         assert_eq!(pick(OWN, rtx), OWN);
     }
+}
+
+/// Dispatches whose mask (`reactive_mask`) reached DLSS.
+static MASKED: AtomicU64 = AtomicU64::new(0);
+
+/// (swizz) `LARP_DLSS_REACTIVE`: which of the title's FidelityFX masks DLSS gets as its
+/// "bias current colour" mask (`DLSS.Input.Bias.Current.Color.Mask`: where it is 1 the
+/// current frame's colour is taken over the history). The title draws them for FSR; DLSS got
+/// neither, so smoke, fire, sparks and water spray (drawn without motion of their own) were
+/// blended with the history as solid surfaces are: smeared into dark blobs that shift as the
+/// history catches up. `reactive` (the default): the reactive mask; `transparency`: the
+/// transparency and composition mask; `off`/`0`: none, as before. Returns the mask's offset
+/// in `ffxDispatchDescUpscale`.
+fn reactive_mask() -> Option<usize> {
+    static WHICH: OnceLock<Option<usize>> = OnceLock::new();
+    *WHICH.get_or_init(|| {
+        let v = std::env::var("LARP_DLSS_REACTIVE").unwrap_or_default().trim().to_ascii_lowercase();
+        let which = match v.as_str() {
+            "off" | "0" | "none" => None,
+            "transparency" => Some(0x108),
+            _ => Some(0xD8),
+        };
+        tracing::info!(
+            mask = match which { Some(0xD8) => "reactive", Some(_) => "transparency", None => "none" },
+            "DLSS: the title's mask for the current colour (LARP_DLSS_REACTIVE)"
+        );
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            tracing::info!(masked = MASKED.load(Relaxed), "DLSS: dispatches given the title's mask in the first minute");
+        });
+        which
+    })
 }

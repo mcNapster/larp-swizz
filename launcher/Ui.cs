@@ -278,7 +278,7 @@ namespace Larp
     // helpers the custom-drawn controls below share. Sizes given to S() are pixels of a 96-DPI screen.
     static class Theme
     {
-        // larp-nerr's look: synthwave. Deep purple, hot pink, teal; everything pill-shaped.
+        // Larp Swizz's look: synthwave. Deep purple, hot pink, teal; everything pill-shaped.
         public static readonly Color Back = Color.FromArgb(19, 11, 34);        // the windows
         public static readonly Color Surface = Color.FromArgb(31, 19, 54);     // the cards on them
         public static readonly Color Panel = Color.FromArgb(46, 28, 78);       // fields and lists
