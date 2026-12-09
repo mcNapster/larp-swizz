@@ -31,7 +31,49 @@ release over the old folder.
 Requirements: Windows 10/11 x64 and an NVIDIA RTX card with a current driver (tested on an
 RTX 4090); AMD cards may work but are not tested here.
 
-### Known issue
+## What's improved over CNF's build
+
+Measured on an RTX 4090 / Ryzen 7 9800X3D at 3440x1440. `SWIZZ.md` has the technical details.
+
+**Smoother driving (fewer hitches)**
+- When you drive into a new area the game streams in thousands of textures at once, and larp
+  set them all up inside one frame (30-85 ms spikes). New textures are now made on a background
+  thread, a slow lookup in that step is now instant, and repeated texture setup is done once.
+  On 15-30 minute test drives larp's own slow frames went from about 5 a minute (up to 85 ms)
+  to about 1 a minute (mostly 20-35 ms).
+- The helper that prepares buffer copies ahead of time keeps work for the next frame instead of
+  dropping it, with higher limits.
+- The graphics driver's background shader recompiling is off (with Windows Developer Mode on),
+  so it no longer eats CPU cores while you play.
+- DirectStorage reads start oldest first, so nothing waits behind newer loads (from SHADDER).
+
+**Faster shaders**
+- Loop hoisting: lookups that every loop pass repeated (resource handles, constant buffers,
+  sizes) are done once before the loop, in all ~19,000 of the game's shaders. Checked with
+  Microsoft's shader validator: same results, no new errors; up to 13% faster on the heaviest
+  shader.
+
+**Graphics fixes**
+- Lamp and stage-light shadows: no more small black squares and dark patches that came and
+  went with the camera angle (a bad shadow rule removed; the clean shadow form is the default).
+- NVIDIA: cars, signs, faces and trees no longer turn black or grey or flash after a while
+  (stale-values fix ported from larp-dilih 1.2.4 / larpcity#2811).
+- DLSS gets the game's reactive mask for its transparency handling.
+- Render scale steps between DLAA and Quality (0.9, 0.85, 0.8, 0.75): sharper reflections and
+  car paint than Quality for much less than DLAA costs.
+- Skodar frame generation (DLSS frame generation through Streamline), with 3x/4x on RTX 40 cards
+  via `dlss_mfg_unlock = on`.
+
+**Controls and sound**
+- Button prompts can show the Xbox button and your key together (`Prompts = both`).
+- Faster reverb: the same sound for less CPU (upstream larp #1824).
+
+**Stability (ported from upstream larp)**
+- Descriptor slot race (#1735), stale heap caches (#1836), first-frame hang when the Windows atom
+  table is full (#2322), stale cache files breaking the pipeline cache (#2161), DirectStorage
+  command capacity (#1984), settings.ini in UTF-16 or ANSI read instead of wiped (#1730).
+
+## Known issue
 
 Smoke, fire and hydrant spray sometimes draw as flat ovals or dark blobs and flicker, more the
 more is burning. larp-dilih shows the same, so it is in the larp core; not fixed yet.
