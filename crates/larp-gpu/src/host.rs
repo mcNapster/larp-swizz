@@ -6492,6 +6492,20 @@ impl Host {
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
     /// had, the wait not be recorded or the list not be closed.
+    /// A list of ours, sent ahead of submission `number`'s next list: the
+    /// copy of the upscaled picture `picture` for the reactive mask
+    /// (`crate::reactive::record_copy`).
+    fn reactive_copy(&self, number: u64, picture: &crate::resource::HostTexture) -> Option<ID3D12CommandList> {
+        let (lease, list) = self.small_list()?;
+        let recorded = crate::reactive::record_copy(&list, picture);
+        // SAFETY: an open list of ours; closed also where nothing was
+        // recorded, as a list kept is.
+        let closed = unsafe { list.Close() }.is_ok();
+        let out = if recorded && closed { list.cast().ok() } else { None };
+        keep_small(number, (lease, list), Vec::new());
+        out
+    }
+
     fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
@@ -9544,6 +9558,14 @@ impl Host {
             list.run_deferred(&mut batch);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            // Our copy of the upscaled picture before the see-through
+            // particles (`crate::reactive`), ahead of the first list of the
+            // frame that draws them.
+            if let Some(picture) = crate::reactive::before_list(list.id())
+                && let Some(copy) = self.reactive_copy(this_submission, &picture)
+            {
+                lists.push(Some(copy));
+            }
             firsts.push(lists.len());
             let repeat = list.repeat();
             if repeat.again
@@ -9569,6 +9591,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                crate::reactive_trace::submitted(list.id());
                 lists.push(list.list.cast().ok());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
@@ -13129,6 +13152,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            start_fullscreen(hwnd);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13869,6 +13893,24 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         switch_borderless(HWND(hwnd));
     }
     true
+}
+
+/// `LARP_WINDOW=fullscreen` (swizz; the launcher's Window choice): the
+/// window the picture is shown in covers its monitor from the start,
+/// without a frame, as after Alt+Enter, which puts it back. Asked of the
+/// window's own thread by a posted Alt+Enter ([`alt_enter`]), once a run.
+fn start_fullscreen(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let wanted = std::env::var("LARP_WINDOW").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fullscreen"));
+    if !wanted || DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // Alt held (bit 29), a first press (bit 30 clear), one repeat.
+    let alt: isize = 1 << 29 | 1;
+    // SAFETY: a message posted to the window, read on its own thread.
+    let posted = unsafe { PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x0D), LPARAM(alt)) };
+    tracing::info!(posted = posted.is_ok(), "window: full screen from the start, borderless (LARP_WINDOW=fullscreen; Alt+Enter for a window)");
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.

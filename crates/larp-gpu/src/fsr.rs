@@ -89,6 +89,8 @@ const _: () = {
 };
 
 const OUTPUT: usize = 6;
+/// The reactive mask's place in the dispatch's resources.
+const REACTIVE: usize = 4;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
@@ -415,6 +417,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        // The title names no reactive mask: ours, where it is asked for
+        // (`crate::reactive`, `LARP_DLSS_AUTO_REACTIVE`), as DLSS gets it;
+        // it stands in the compute-read state FSR takes.
+        if missing.is_empty() {
+            crate::reactive::dispatching(named[0] as usize, list.id());
+        }
+        let own_mask = (missing.is_empty() && host[REACTIVE].is_none())
+            .then(|| host[0].and_then(|now| crate::reactive::mask(list, now, title.render)))
+            .flatten();
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -426,6 +437,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
+            }
+            if let Some(mask) = &own_mask {
+                d.resources[REACTIVE] = ffx::resource(mask, ffx::STATE_COMPUTE_READ);
             }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
@@ -452,6 +466,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
+        // The mask tinted over the picture, where asked for (`crate::reactive`).
+        if result == ffx::OK
+            && let Some(o) = host[OUTPUT]
+        {
+            crate::reactive::show_over(list, o, title.render, title.upscale);
+        }
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.

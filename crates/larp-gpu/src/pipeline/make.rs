@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -76,6 +76,16 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 impl Pending {
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container, and the low bit for a quad mask variant's pixel
+    /// stage, which is a program of its own. (Yahiake/larp #11, after aptenstudio.)
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+    }
+
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
@@ -1285,9 +1295,21 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the queued pipelines [`Queue::pop`] looks for one whose new
+/// shaders no other worker is compiling: a material's variants run to more
+/// than 64 in the world's load (a model of the queue over its 22,882
+/// pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -1295,7 +1317,14 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last.
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1314,16 +1343,53 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    /// The next pipeline for worker `worker` to make: one a draw asks for
+    /// first, then a queued one none of whose shaders another worker is
+    /// compiling for the first time ([`Queue::pop_queued`]).
+    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = requested.or_else(|| self.pop_queued())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+
+    /// The first queued pipeline none of whose shaders another worker is
+    /// compiling for the first time, within [`GRAPHICS_SCAN`] of the front;
+    /// else the front one. The host driver compiles each new shader at the
+    /// pipeline it first comes with and reuses it whatever the partner or
+    /// state (NVIDIA, cold cache: 5.0 s for a pipeline with a new mesh and
+    /// pixel shader, 37 ms with both compiled), and the title creates a
+    /// material's variants one after another: taken in order, 12 workers
+    /// compiled 5,943 of a world load's 22,882 pipelines' shaders again
+    /// elsewhere (Yahiake/larp #11: -14 % process time). Only the order
+    /// changes, never what is made.
+    fn pop_queued(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -1353,10 +1419,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop(worker) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1424,7 +1490,7 @@ fn workers() -> bool {
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
-            let spawned = builder.spawn(|| {
+            let spawned = builder.spawn(move || {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
@@ -1433,7 +1499,7 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let p = next(i);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();

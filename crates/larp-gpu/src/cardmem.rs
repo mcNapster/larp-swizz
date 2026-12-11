@@ -272,11 +272,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    // One step (larp-amd PR 727, TibixDev): a look and then an add let two
+    // threads both pass with only room for one.
+    let most = (f.budget / 10 * 8).saturating_sub(f.used);
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |placed| placed.checked_add(bytes).filter(|&after| after <= most))
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -303,8 +304,9 @@ pub(crate) fn share_pool() -> bool {
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// size: a card of 10 GB has about 9.) 9.5 GiB (fork-nn 8dbf8b5): a card
+/// whose budget is just under 10 GiB has room for its own copies.
+const SHARE_UNDER: u64 = 19 << 29;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

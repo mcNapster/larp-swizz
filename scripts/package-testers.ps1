@@ -137,11 +137,9 @@ $lic = Join-Path $dir 'licenses'
 foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl') {
     if (-not (Get-ChildItem -File (Join-Path $lic $part) -ErrorAction SilentlyContinue)) { throw "no licence text in package\licenses\$part" }
 }
-New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis'), (Join-Path $lic 'titan-one') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis') | Out-Null
 Copy-Item (Join-Path $BuildDir 'crates\larp-gpu\d3d12ma\LICENSE.txt'), (Join-Path $BuildDir 'crates\larp-gpu\d3d12ma\NOTICES.txt') (Join-Path $lic 'd3d12ma')
 Copy-Item (Join-Path $BuildDir 'crates\larp-gpu\src\nis\LICENSE.txt') (Join-Path $lic 'nis')
-# The launcher's bundled font (SIL OFL: its licence goes with it).
-Copy-Item (Join-Path $BuildDir 'launcher\fonts\OFL.txt') (Join-Path $lic 'titan-one')
 
 # Replacement shaders: the outputs of today's sources only (the build never deletes an output whose source went).
 $shaderCount = 0

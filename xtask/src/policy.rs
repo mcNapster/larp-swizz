@@ -38,10 +38,6 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
     ),
     (
-        "launcher/fonts/TitanOne-Regular.ttf",
-        "not game material: the Titan One font (Rodrigo Fuenzalida, SIL Open Font License 1.1, launcher/fonts/OFL.txt), embedded in the launcher for its headings (docs/asset-policy.md)",
-    ),
-    (
         "crates/larp-hle/src/modules/gameinput/bindings.ini",
         "not game material: larp's default mouse and keyboard bindings, text written for larp and shipped as the package's bindings.ini (docs/asset-policy.md)",
     ),

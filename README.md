@@ -1,399 +1,194 @@
 # Larp Swizz
 
-**Version 1.0** (2026-12-08). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
-shadows and NVIDIA cards, plus fixes ported from larp-dilih and SHADDER. `SWIZZ.md` lists every
-change; `ISSUES.md` lists known issues.
+**Version 1.1** (2026-12-11). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
+bottom). `SWIZZ.md` lists the 1.0 changes, `docs/SWITCHES.md` the `LARP_*` switches.
 
-A compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies. CREDITS.md names the projects it builds on.
+A compatibility layer that runs an Xbox Series title natively on Windows from files the user
+supplies.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**This repository contains no game files, code or assets.** You need your own copy of the game.
+It is not affiliated with or endorsed by the game's developer or publisher.
 
 ## Install and play
 
-1. Download `CNF-larp-swizz.zip` from the [latest release](../../releases/latest) and extract it
-   anywhere (not inside the game's folder).
-2. Recommended: turn on Windows Developer Mode, so the build can stop the graphics driver's
-   background shader recompiling (it costs frames while you drive).
-   - Windows 11: Settings > System > For developers > Developer Mode: On
-   - Windows 10: Settings > Update & Security > For developers > Developer mode
-3. Start `larpswizz.exe` and point it at the game's `game_scarlett_master.exe` once.
-4. Press Play. The first start compiles shaders on the loading screen (about 15-20 minutes);
-   later starts are quick.
-5. In game: F10 opens the settings menu (upscaler, frame generation, quality), F9 the
-   performance panel, F6 lets the mouse go.
+1. Download the package from the [latest release](../../releases/latest) and extract it anywhere
+   (not inside the game's folder).
+2. Start `larpswizz.exe`. On the **Play** page, point it at the game's `game_scarlett_master.exe`
+   once, pick a resolution and Window or Fullscreen (borderless).
+3. Recommended: on the **Swizz** page, turn on Windows Developer Mode (one admin prompt). It lets the
+   build stop the graphics driver's background shader recompiling, which costs frames while you drive.
+4. Press **START**. The first start prepares shaders and pipelines (several minutes); later starts
+   only prepare what changed.
+5. In game: F10 opens the settings menu, F9 the performance panel, F5 the Kerosene menu.
 
-Your saves and settings stay in the extracted folder (`data\`). To update, extract a new
-release over the old folder.
+Saves and settings stay in the extracted folder (`data\`). To update, extract a new release over the
+old folder (or into a new one and move `data\` and `cache\` over).
 
-Requirements: Windows 10/11 x64 and an NVIDIA RTX card with a current driver (tested on an
-RTX 4090); AMD cards may work but are not tested here.
+Requirements: Windows 10/11 x64 and an NVIDIA RTX card with a current driver (tested on an RTX 4090).
+AMD cards get FSR 4 / FSR 3.1 upscaling and FSR frame generation automatically; not tested here.
 
-## What's improved over CNF's build
+## The launcher
 
-Measured on an RTX 4090 / Ryzen 7 9800X3D at 3440x1440. `SWIZZ.md` has the technical details.
+The old launcher is gone: `larpswizz.exe` is now Larp Swizz's own launcher (black and green, five
+pages). Its settings are in `LarpSwizz.ini` beside it.
 
-**Smoother driving (fewer hitches)**
-- When you drive into a new area the game streams in thousands of textures at once, and larp
-  set them all up inside one frame (30-85 ms spikes). New textures are now made on a background
-  thread, a slow lookup in that step is now instant, and repeated texture setup is done once.
-  On 15-30 minute test drives larp's own slow frames went from about 5 a minute (up to 85 ms)
-  to about 1 a minute (mostly 20-35 ms).
-- The helper that prepares buffer copies ahead of time keeps work for the next frame instead of
-  dropping it, with higher limits.
-- The graphics driver's background shader recompiling is off (with Windows Developer Mode on),
-  so it no longer eats CPU cores while you play.
-- DirectStorage reads start oldest first, so nothing waits behind newer loads (from SHADDER).
+- **Play:** the game's exe, resolution (your screen's size first), Window or Fullscreen (borderless),
+  Xbox Series X or S, DLSS preset (M, L, K, J), and which sharpener DLSS uses (NIS or CAS).
+- **Graphics:** every option of the game's `settings.ini`, with what each one does. Upscaler, render
+  scale (Upscaler mode: DLAA, 0.9 down to Ultra Performance), sharpening, frame generation and so on.
+- **Swizz:** Windows Developer Mode, Kerosene on or off, bind-fast, the hitch logger, the weather fix,
+  the sharp window (see below), the particle mask for DLSS and FSR, shader preparation, owned add-ons.
+- **Tools:** prepare shaders now, open the logs, zip the logs for a bug report (your Windows user name
+  taken out), desktop shortcut, and a box for extra `LARP_*` test switches.
+- **About:** version and credits.
 
-**Faster shaders**
-- Loop hoisting: lookups that every loop pass repeated (resource handles, constant buffers,
-  sizes) are done once before the loop, in all ~19,000 of the game's shaders. Checked with
-  Microsoft's shader validator: same results, no new errors; up to 13% faster on the heaviest
-  shader.
+The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
 
-**Graphics fixes**
-- Lamp and stage-light shadows: no more small black squares and dark patches that came and
-  went with the camera angle (a bad shadow rule removed; the clean shadow form is the default).
-- NVIDIA: cars, signs, faces and trees no longer turn black or grey or flash after a while
-  (stale-values fix ported from larp-dilih 1.2.4 / larpcity#2811).
-- DLSS gets the game's reactive mask for its transparency handling.
-- Render scale steps between DLAA and Quality (0.9, 0.85, 0.8, 0.75): sharper reflections and
-  car paint than Quality for much less than DLAA costs.
-- Skodar frame generation (DLSS frame generation through Streamline), with 3x/4x on RTX 40 cards
-  via `dlss_mfg_unlock = on`.
+## What's new in 1.1
 
-**Controls and sound**
-- Button prompts can show the Xbox button and your key together (`Prompts = both`).
-- Faster reverb: the same sound for less CPU (upstream larp #1824).
+**Smoother play**
+- A freeze in windowed mode is fixed. During play the mouse could catch the edge of the window and
+  resize it, and Windows then spent a second or more redrawing the window frame while the game
+  waited. The game window no longer has a resize border (`LARP_WINDOW_RESIZE=1` brings it back).
+- Freeze catcher: when no frame comes for 0.5 s, every thread's position goes to `play.log`, so a
+  freeze says what it waited on (`LARP_FREEZE_STACKS_MS`, 0 off). A window log records window size,
+  focus and display changes, and any window message that took 100 ms or more (`LARP_WINDOW_LOG=0` off).
+- The game's fence wait sleeps until the card is done instead of spinning a CPU core (larp #4477,
+  `LARP_OPT_FENCE_WAIT=0` off).
+- DirectStorage decompression through libdeflate (`LARP_LIBDEFLATE=0` off), and texture readers on
+  several threads (larp #4258).
 
-**Stability (ported from upstream larp)**
-- Descriptor slot race (#1735), stale heap caches (#1836), first-frame hang when the Windows atom
-  table is full (#2322), stale cache files breaking the pipeline cache (#2161), DirectStorage
-  command capacity (#1984), settings.ini in UTF-16 or ANSI read instead of wiped (#1730).
+**Picture**
+- Sharper textures under DLSS and FSR: the game's upscaler texture bias now reaches the card, where
+  before textures were sampled one or two levels blurrier than the game asks (from larp-frontier).
+- Smooth texture filtering kept where some sampler slots had been turned into blocky ones.
+- Skodar frame generation gets the game's real camera: no more smearing under car bumpers.
+- Particle mask (Swizz page, test): the game gives the upscaler no mask for smoke, fire and spray, so
+  they were blended with old frames into blobs. Larp Swizz now makes one, for DLSS and FSR. "Show the
+  particle mask" tints what it covers magenta, to check it.
+- Ray Reconstruction: reflections by view angle (Swizz page, test).
+- DLSS presets M and L (DLSS 4.5).
+- Sharp window (Swizz page, test, `LARP_DPI_AWARE=1`). At a Windows display scale above 100 %,
+  Windows stretches the game's window like a picture: softer, and never shown straight to the
+  screen. With this on, the window uses the screen's real pixels. It then looks smaller, so pick a
+  bigger resolution to match.
+- 5120x2160 and other screen sizes in the launcher; fullscreen (borderless) from the start.
 
-## Known issue
+**Sound**
+- Crackle in another voice fixed: a decoder's carry-over audio (up to 1,034 bytes) was written into a
+  256 or 512-byte buffer and over the next voice's audio. Now 16 bytes go there (from harp).
+- No click where two pieces of loud audio meet: the carried audio is kept at full precision, no longer
+  clipped to 16 bits (larp #4912).
 
-Smoke, fire and hydrant spray sometimes draw as flat ovals or dark blobs and flicker, more the
-more is burning. larp-dilih shows the same, so it is in the larp core; not fixed yet.
+**World**
+- Weather fix, on by default (Swizz page): weather a mission or script left stuck is released, missing
+  seasonal weather types are mapped, and the season follows the story. By sov87, as GimzzyLarp ships
+  it. Game build 1.0.2.1 only; nothing is changed if the game's code differs.
 
-## Credits
+**Saves and stability**
+- A save cut short by a crash is no longer loaded half-made: the last complete one is (larp #5264).
+  Moving saves from the old layout is now all or nothing, so no file is lost.
+- Crash fixes from upstream larp:
+  - retired graphics descriptors made null (#5145);
+  - the DirectStorage store drops its queue when it cannot open (#3292);
+  - a bad scalar register in a shader refused (#4293);
+  - remembered "page readable" answers expire (#4362);
+  - a 4 GiB alias pool, for 4K and wider screens at ultra (#4585).
+- Shader translator fixes: reciprocal rounding (#3251), signed overflow flag on scalar add and
+  subtract, half-float conversion rewritten (checked on all 2^32 inputs), cube map LOD clamp (#3832).
+- Video memory budget fix (PR 727) and a 9.5 GiB shared-memory threshold.
 
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew.
-- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its
-  contributors (GPL-3.0) is the source of the mouse and keyboard support:
-  the bindings, the 1:1 look hook and the map and menu hooks were ported
-  from its v2026.12.04.01 release.
+## Fire, smoke and frame rate
+
+Heavy fire and smoke is the hardest thing for this build. Measured on an RTX 4090: the card's time per
+frame went from about 30 ms to about 38 ms under heavy fire, and smoke could break up into blobs and
+stutter. Two things help:
+
+1. **Particle mask** (launcher, Swizz page). It keeps smoke, fire and water spray from blending into
+   blobs with DLSS or FSR.
+2. **Kerosene's fire settings** (F5 > World). They keep the amount of fire in check:
+   - **Fire Limit** (Off, 5, 10, 20, 40 fires): no more than that many fires within 100 m of you. Past
+     the limit the farthest are put out first (checked twice a second). 20 is a good middle.
+   - **Fire Time Limit** (0 to 30 s, 0 = off): how long fire and explosions may last, smoke and debris
+     included. The ground around you (80 m) is watched in 20 m squares. A square's fire goes out that
+     long after it first burned, its smoke fades as a fire burning out does, and what is left is
+     cleared 5 s later. 10 to 15 s keeps fights looking right and the frame rate steady.
+   - **No Car Fires** (on or off): cars around you (100 m) and yours don't catch fire, so no burning
+     engines or petrol tanks. Those were the biggest source of fire and smoke in testing. Explosions
+     still happen. Off: they can burn again.
+   - Weapons > **Impact Effect** (Incendiary, Explosive) starts fires on purpose, for testing.
+
+   Each of these writes a line to `mods\ViceHook.log` when it acts.
+
+The fire settings are a change to Kerosene (MIT, by ACDevkit). The patch is in
+`mods/kerosene/kerosene-swizz.patch`.
+
+## My settings (swizz)
+
+RTX 4090, Ryzen 7 9800X3D, 5120x2160 screen at 125 % scaling. These are what I play with now. They're
+a starting point for a strong PC, not a rule.
+
+**Launcher**
+- Play: 3440x1440, Fullscreen (borderless), Series X, DLSS preset M, sharpener NIS.
+- Swizz: Developer Mode on, Kerosene on, bind-fast on, hitch logger on, weather fix on, particle mask
+  on (show off), shader preparation on.
+
+**Graphics (settings.ini)**
+- Frame rate 60, upscaler `dlss-rr`, upscaler mode balanced, sharpening 1, manual mip bias -0.5.
+- Frame generation 3x with `skodar`, `dlss_mfg_unlock = on`, Reflex boost.
+- Texture detail full, textures, lighting, volumetrics, particles, tessellation, subsurface scattering,
+  decals, POM, hair, fur, timecycle and every max-texture option at ultra.
+- Shadows (directional, local, soft, grass), global illumination, reflections, mirrors and water at
+  high.
+- Ray-traced local shadows low, ray-traced LOD light shadows off, ray-traced dynamic shadows off.
+- Exposure +0.5, motion blur on (limit 4), VRS off, map MSAA on.
+
+## Known issues
+
+- Heavy fire and smoke still costs a lot of frame rate (see above).
+- In windowed mode at a Windows display scale above 100 % the picture is stretched by Windows unless
+  the sharp window option is on.
+- `ISSUES.md` lists older reports from the builds this one is based on.
 
 ## Building
 
-Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a
-C++17 compiler, and `dxc` (the one `DXC` names, else the newest of the Windows
-Kits, else `dxc` on the path).
+Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler, and `dxc`.
 
-The replacement shaders' sources are not in this tree (`docs/asset-policy.md`):
-the build compiles the ones in the `replace` folder of `LARP_SHADERS_DIR`,
-which `.cargo/config.toml` sets to `larp-shaders` beside the checkout unless
-the environment names another place. Where that folder is missing the build
-compiles none (and warns when it is there without sources); what is already
-compiled in `target\shader-replace` stays.
+The replacement shaders' sources are not in this tree (`docs/asset-policy.md`): the build compiles the
+ones in the `replace` folder of `LARP_SHADERS_DIR` (`.cargo/config.toml`), and what is already compiled
+in `target\shader-replace` stays.
 
 ```powershell
 cargo build --release -p larp
+.\scripts\build-launcher.ps1      # target\launcher\larpswizz.exe (swizz-launcher\)
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
 
-## Launcher
-
-`scripts\build-launcher.ps1` builds `target\launcher\larp-nerr.exe` (the
-.NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
-in the folder above a `bin` folder holding it. It asks for the game's exe once,
-and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
-with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
-its quality, sharpening, frame generation, texture detail, the cache, data
-and Streamline folders and the mouse and keyboard bindings. A setting left at
-"As set in the game" is not set, so the F10 menu's choice applies. It
-moves the game's window onto the chosen display and makes it borderless
-there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-nerr\launcher.ini`;
-logs (larp's output): `%LOCALAPPDATA%\larp-nerr\logs`.
-
-Three tabs. Game: the folders and the picture. Controls: `bindings.ini` as rows
-of key boxes (click one, then press a key or click it with a mouse button;
-right-click empties it) and the mouse settings, written to the file at each
-change, comments kept, and only with key names larp's reader takes (one line it
-refuses turns mouse and keys off). The file is the package's, beside
-`options.ini` (as `bin\launch.ps1` reads it), unless another is chosen; when
-there is none yet, Play writes the default keys the page shows, so the game
-plays with them.
-Advanced: priority, log, and `options.ini`'s switches (shader preload, stream
-budget, DLSS MFG unlock, timing reports, owned add-ons). In a package the
-launcher reads `options.ini` at its start and writes these back to it: a key
-already in the file is set in place, and one that is not is added only when the
-package's `bin\launch.ps1` takes it (its `$opt` table; the script stops at a
-key it does not know). So the `.cmd` scripts start the game the same way; it
-also takes the game from `game-dir.txt`.
-
-Play is one click: the NVIDIA shader heap (once), `larp precompile --if-needed`,
-then the game. `larp precompile` runs without a console window: the launcher
-reads its progress bar and shows it on a loading screen over its window (what
-it is at, the share done, the rate, the time left, compiled and cached counts).
-Skip there ends it and the game starts; the game makes what is missing, and
-the next precompile goes on where this one stopped. What larp said is kept in
-`%LOCALAPPDATA%\larp-nerr\logs\precompile.log`. With Shader preload at "Full
-after a driver update" (the
-default) the first start, and the first after the card or its driver changed,
-runs with `LARP_PIPELINE_PRELOAD=all` (what `preload-shaders.cmd` did by hand);
-other starts use `drawn`.
-
-Desktop shortcut (under Contacts) makes a shortcut that starts
-`larp-nerr.exe --play`: the same Play without the settings window, with the
-settings saved in the launcher at that moment (a setting changed there later
-is what the next start uses). The loading screen shows while shaders are
-checked or precompiled and until the game's window appears; the launcher then
-stays hidden and ends with the game. Where the start cannot go on (no larp.exe
-or game set) or the game fails, the launcher itself opens with why on its
-status line. Shift held while opening the shortcut opens the launcher.
-
-## Keyboard and mouse without bindings.ini
-
-From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
-(`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
-default) lets the keyboard press the pad until a pad presses something, and a
-click in the window captures the mouse: Raw Input look on the right stick,
-left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
-D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
-`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
-`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
-`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
-sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
-crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
-move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
-Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
-`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
-`LARP_WHEEL_SCROLL_INVERT`).
-
-## No vignette
-
-Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves out the
-title's vignette, the darkening toward the screen's edges: in the twelve builds of its
-final composite pixel program (`PS_Composite` and its variants) the test of the
-vignette's strength is made to skip the tint, the path the title takes with a strength
-of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
-changes. Only those programs are translated anew; with the switch off no translation or
-cache key changes.
-
-## Sharpening and picture options
-
-All off by default; with them off the picture is as before.
-
-- `LARP_SHARPEN_MODE=nis|cas` (launcher: DLSS sharpener): which pass sharpens DLSS's picture
-  at the `LARP_SHARPENING` strength. `nis` (default) is NVIDIA Image Scaling's sharpen-only
-  pass; `cas` is AMD FidelityFX CAS's (`crates/larp-gpu/src/cas/`, MIT). Under FFX_HDR CAS
-  sharpens a tone mapped proxy of each channel, `x / (1 + x)`, and undoes it after
-  (`crates/larp-gpu/src/sharpen.rs`). FSR keeps its own RCAS.
-- `LARP_LUMASHARPEN=<0..3>` (launcher: Luma sharpen), `LARP_LUMASHARPEN_CLAMP=<limit>`
-  (default 0.035): an unsharp mask on luma (3x3 binomial blur), the change clamped to the
-  limit and added to each channel alike.
-- `LARP_VIBRANCE=<-1..1>` (launcher: Vibrance), `LARP_VIBRANCE_BALANCE=r,g,b` (default
-  1,1,1): saturation raised more in dull colours than in vivid ones, the luma kept; greys
-  stay grey; below 0 it takes colour away.
-
-Luma sharpen and vibrance run in one pass of ours right after the title's final composite
-(`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
-mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
-
-## DLSS Ray Reconstruction
-
-Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10
-menu, or the launcher) makes DLSS Ray Reconstruction do the upscaling in
-place of DLSS Super Resolution, through the driver's NGX like DLSS itself.
-It needs `nvngx_dlssd.dll` in the DLSS model folder (`LARP_DLSS_PATH`; the
-launcher's `dlss` folder) and the title's camera hook. Its guides come from
-the title's G-buffer (diffuse albedo, normals with roughness, specular
-albedo), decoded by a small compute pass of ours. Where they or the camera
-are missing (menus, loading, the first frames) DLSS Super Resolution stands
-in; the F10 menu's upscaler line says why. `LARP_DLSS_RR_PRESET`: `default`
-(the default), `d`, `e` or `f`.
-
-Ray reconstruction is given what the title hands its upscaler: the lit scene
-after the title's own denoisers. Leaving those out is a separate opt-in, by
-the shader hashes `LARP_SKIP_PIPELINES` takes (comma-separated; each skips
-always, not only under ray reconstruction, and a skipped pass leaves its
-output as it was, so a group may freeze or smear its effect):
-
-| Group | Pass | Hash |
-|---|---|---|
-| reflections | `CS_SpatialFilterAlpha` | `0b922bb75dab88ed` |
-| reflections | `CS_VarianceFilterAlpha` | `5964b734c70b91eb` |
-| reflections | `CS_TemporalResolve2_Opaque` | `71883e40620a567a` |
-| reflections | `CS_TemporalResolve1_Alpha` | `34992f2b65a789a5` |
-| reflections | `CS_TemporalResolve2_Water` | `9a33a94e28209a2f` |
-| shadows | `CS_DenoiseShadowMaskLDSPacked` | `0ea6fac38d096770` |
-| diffuse | `CS_Primary_SpatialFilter` | `27eda70a9b51b1b7` |
-| diffuse | `CS_IrradianceCache_SpatialFilter` | `24da8a76ee9d2bda` |
-| diffuse | `CS_ScreenProbes_TemporalResolve` | `34fb51b8a0312e82` |
-| diffuse | `CS_ScreenProbes_RadianceSpatialFilter` | `8cb27ccf2d50c606` |
-| diffuse | `CS_ScreenProbes_ResponsivenessSpatialFilter` | `51b2cf55e244b3f5` |
-| history | `CS_Disocclusion` | `488b12f581b37bfc` |
-| history | `CS_UpdateHistory` | `6fad2980c2774c90` |
-
-The hashes are DropItLikeItsHot's (its `rrdenoise` list), seen on its runs.
-
-## Audio at low frame rates
-
-The XMA decoder keeps the title's audio rings full when every core is busy
-(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported).
-On by default; each switch's `0` turns it off:
-`LARP_AUDIO_PRIORITY` (the decoding thread runs time critical in the
-"Pro Audio" class), `LARP_AUDIO_BUFFER_MS` (60: PCM decoded ahead of each
-ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
-(50: a stream whose input ran dry waits this long for a refill before it
-restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
-out plays on when the title refills it). The log's "audio switches" line
-says what is in effect.
-
-## Textures and culling (DILIH ports)
-
-Two of DropItLikeItsHot's picture fixes, for black textures and objects
-flickering in and out. On by default; each switch's `0` turns it off:
-`LARP_FILLED_LEVELS` (a placed texture whose read found pages of its finer
-levels not there, which read as zeros and show black, is shown from the
-first level whose bytes were all there; its slots are made again when that
-level changes, and its memory is looked at every 8 frames and read again
-once more levels are there) and `LARP_CULL_FIRST` (the title's culling chain
-on the card, its depth pyramid, count resets and culls, known by program
-name, always waits for its pipelines, also where the title's watchdog is not
-fed, and `LARP_SKIP_PIPELINES` never skips it: a cull dropped leaves the
-indirect draws with another frame's counts). The log says each switch's
-state; "a read found levels without bytes" lines (at powers of two) count
-what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
-quad sample mask variants (the title's method 0x470), with no switch.
-
-## Ray-tracing build flags
-
-Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
-acceleration structures with `PREFER_FAST_TRACE` in place of the title's
-`PREFER_FAST_BUILD`; `ALLOW_UPDATE`, `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
-stay as the title asked, and the prebuild sizes the title is told take the same flags.
-
-| `LARP_RT_FAST_TRACE` | Builds that get `PREFER_FAST_TRACE` |
-|---|---|
-| `0` (default) | none: the title's flags |
-| `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
-| `2` | every build, updates included |
-
-The mode is logged once; the RT report line of a diagnostics build
-(`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
-counts the builds it changed a frame.
-
-## Profiling (DILIH port)
-
-`LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
-of the process for `LARP_CPU_SAMPLE_SECONDS` (60) from second
-`LARP_CPU_SAMPLE_FROM` (120) on, and writes `cpu-sample\cpu-sample-<time>.txt`
-in `LARP_CACHE_DIR` (or `LARP_CPU_SAMPLE_OUT=<file>`); the log's
-"LARP_CPU_SAMPLE: written to" line names it. `cargo xtask cpu-report <file or
-run folder>` makes it a report: functions of every thread together, then by
-thread group (larp's threads by name, the title's by where they began), and
-the time by larp subsystem (`larp_gpu::host` and so on). larp's functions
-are named from its `.pdb` (`--exe` for a copy of the build); the title's code
-is listed by image and offset only, and nothing of it is read. The doc of
-`crates/larp-gpu/src/cpusample.rs` has the details and the file's format.
-
-## Pipelines the host card refuses
-
-A driver can refuse a translated program's pipeline (`E_INVALIDARG`) that
-another card's takes: the log's "host pipeline: refused" line. Seen on a
-player's NVIDIA laptop GPU for three 1024-thread compute programs
-(`CS_CalcRasterClassificationListCounts` `eae3498e6553afa8`,
-`CS_CalcRTClassificationListCounts` `67353810417f6c19`,
-`CS_WriteRTClassificationResults` `4e9b58cc637d9272`), which an RTX 5080
-takes; minutes later the laptop's device hung.
-
-- At the start the log's "host GPU" line names the card, its driver
-  version (NVIDIA's as its tools show it) and whether it has the device
-  features the translations use; a card without one of them also gets an
-  error line naming it.
-- A refused compute pipeline is made once more from the program's
-  conservative translation: the same code without its `WaveSize` pin where
-  every wave of the card has that size anyway (NVIDIA: 32). The log says it
-  loudly, with the program's name, whether that one is taken or not.
-- A dispatch of a program still without a pipeline is dropped. From the
-  first such drop on, every indirect draw and dispatch has its records
-  bounded on the card before they are read (a pass of ours per execution),
-  so arguments or counts that program would have written cannot run the card
-  until the display driver resets.
-- `LARP_D3D12_DRED` (device-removed data: breadcrumbs and page faults in the
-  removal report, at some cost): `1` on, `0` off; unset, it is on for the one
-  start after a run whose device was removed without it (the mark is
-  `dred-next-start` in the pipeline cache folder).
-- `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the listed
-  compute programs' pipelines are taken as refused, without asking the
-  driver; `:all` refuses the conservative retry too.
-- `larp translate --conservative` translates as the retry does
-  (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
-
-## Shadow tile balance cap
-
-`LARP_TILE_BALANCE_CAP=1` stops `CS_ShadowTileBalanceRTCost`'s loops after
-1,024 rounds instead of 4,096 (Darner's default; cafe measured 0.88 ms less a
-frame on an RTX 2080 Ti). Off by default: with it, run LA2 showed the sun
-shadow in 16 x 16 tile staircases that grew over the run (shorts, railings).
-
-## Older cards (GeForce GTX 10)
-
-At the start the log's `host GPU` line has the card's features and a warning follows for each
-one it lacks. A GTX 1080 Ti (Pascal) lacks mesh shaders
-(every mesh draw is dropped: most of the world is not drawn yet), ray tracing tier 1.1 (ray
-tracing is off), barycentrics and a pixel program's stencil reference output (programs that
-need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also where DLSS was
-asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
-newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
-
-## Tester package
-
-`scripts\package-testers.ps1` makes the package for testers in CNF's release
-layout (`bin\larp.exe` and its runtime, `configure.cmd`, `series-x.cmd`,
-`series-s.cmd`, `options.ini`), with the launcher, `README.txt`
-(`package\README.txt`: what is new compared to CNF's larp, how to start;
-keep its "What is new" list current), `BUILD.txt` (commit, date, what is in
-it), `SOURCE-OFFER.txt` (GPL-3.0 section 6(b): the package holds no source),
-`LICENSE`, `CREDITS.md` and `licenses\` (`package\licenses`: the runtime's
-official licence texts; `SOURCES.txt` names where each came from). It writes
-a folder and its `.zip` outside the repository (default
-`%USERPROFILE%\larp-packages`) and uploads nothing.
-
-```powershell
-$env:LARP_SHADERS_DIR = 'C:/path/to/larp-shaders'
-.\scripts\package-testers.ps1 -Branch larp-dilih [-Commit <rev>]
-```
-
-- The build is a clean checkout of that commit in `-BuildDir` (default
-  `C:\build\larp-dilih`, outside the user profile), removed at the end
-  (`-KeepBuild` leaves it). The script stops if `larp.exe` or the launcher
-  holds a path of this PC's user. The package's own files come from the
-  script's checkout, so any commit can be packaged.
-- `-Shaders include` (default, the owner's decision of 2026-12-05) packs the
-  compiled replacement shaders built from `LARP_SHADERS_DIR`; `exclude`
-  leaves `bin\shader-replace` empty (larp stops at its start without the
-  folder) and the translator's output runs for those programs.
-- `-Runtime` (default `%USERPROFILE%\larp-play\bin`, read only) gives the
-  Agility SDK runtime (`D3D12\`, the version `agility.rs` names), `dlss\`
-  and `fsr\`; `-VcRedist` the Visual C++ runtime (default: the installed
-  Visual Studio's newest x64 redistributable). When either changes version,
-  fetch the matching licence into `package\licenses` and update `SOURCES.txt`.
-- `SOURCE-OFFER.txt` names no person (the owner's decision): it asks for
-  the source in the channel or server the package came from. `-Contact`
-  replaces that sentence.
-
-Position fetch stays off and its preview runtime (`D3D12-sm610`,
-`shader-replace-610`) is never packaged; neither are game files, saves,
-caches or logs. The script checks every file against an allowlist before it
-zips.
+`scripts\package-testers.ps1` makes the release package.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE). Third-party code keeps its own license (listed in
+`CREDITS.md`).
+
+## Credits
+
+Larp Swizz stands on the work of many people. `CREDITS.md` names every change, where it came from and
+who wrote it. In short:
+
+- **larp** by **CNF**, the base of this build, itself based on **VIctory** by **Marvisak** and its
+  contributors.
+- The larp community: **gamingwithhomie/larp** and **LarpCity**'s contributors, whose fixes are named
+  by issue number above.
+- **DropItLikeItsHot / RicerBoy** (larp-dilih and the DILIH launcher the earlier launcher came from),
+  **MackarelGhost** (cnf-extras), **Bellic**, **affluentlizard**, **Nerr**, **Darner** by **TrustNo1**
+  (mouse and keyboard), **SHADDER** by **shadder6**, **Gimzzy**, **AvixWinner** (larp-winner),
+  **Yahiake**, **Skodar** (Skodar frame generation), **DelusionalWizard** (DelusionFix), **hunch**
+  (harp), **cuddlyblanket** and **mythical** (larp-frontier), the **GhostX** authors,
+  **LovelyCrybaby** (thanos-larp), the larp-dan authors, and **sov87** (the weather fix).
+- **ACDevkit** and the Kerosene contributors for **Kerosene** (MIT), with ViceHook.
+- **[XCL](https://github.com/ivall/xcl)** by ivall (a reference only; nothing copied).
+- Third-party libraries: AMD D3D12 Memory Allocator and FidelityFX CAS, NVIDIA Image Scaling (MIT),
+  libdeflate (Eric Biggers, MIT), and NVIDIA DLSS / Streamline and AMD FidelityFX runtimes, which the
+  package ships as their vendors allow.

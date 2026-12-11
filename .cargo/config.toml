@@ -3,6 +3,9 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+# libdeflate (`libdeflater`, DirectStorage's zlib chunks) uses C11 atomics,
+# which MSVC's C compiler takes only with /std:c11.
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11"
 # The replacement shaders' sources (larp's translations of the title's own programs) are kept out of
 # this tree (docs/asset-policy.md): by default in `larp-shaders` beside this checkout, their files in
 # its `replace` folder. A LARP_SHADERS_DIR set in the environment wins over this.

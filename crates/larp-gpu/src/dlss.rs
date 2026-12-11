@@ -1472,6 +1472,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
+    let title_color = color;
+    let title_out = out;
     // (swizz) The title's mask for the current frame's colour (`reactive_mask`).
     let mask = reactive_mask().map(|offset| (resource(offset), read::<u32>(desc, offset + 0x28)));
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
@@ -1495,6 +1497,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        crate::reactive_trace::dispatched(title_color as usize, list.id());
+        crate::reactive::dispatching(title_color as usize, list.id());
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
@@ -1503,6 +1507,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // title left it otherwise (as `crate::fsr::dispatch` moves it), and
         // back after.
         const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        // Where each of the title's two masks stands (`MASK_SEEN`): named
+        // or not, and with a host copy or not.
+        for (i, offset) in [0xD8usize, 0x108].into_iter().enumerate() {
+            let m = resource(offset);
+            let at = if m.is_null() { 0 } else if crate::resource::host_side(m).is_none() { 1 } else { 2 };
+            MASK_SEEN[i][at].fetch_add(1, Relaxed);
+        }
         let mask = mask.filter(|(m, _)| !m.is_null() && crate::resource::host_side(*m).is_some());
         let mask_moved = mask
             .filter(|(_, state)| state & crate::ffx::STATE_COMPUTE_READ == 0)
@@ -1511,6 +1522,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::barriers::title_transition(list, m, u32::MAX, from, NON_PIXEL_SHADER_RESOURCE);
         }
         let mask_host = mask.and_then(|(m, _)| input(list, m));
+        // The title names no mask: ours, where it is asked for (`crate::reactive`).
+        let own_mask = if mask_host.is_none() {
+            input_resource(list, title_color).and_then(|now| crate::reactive::mask(list, now, render))
+        } else {
+            None
+        };
+        let mask_host = mask_host.or_else(|| own_mask.as_ref().map(ID3D12Resource::as_raw));
         if mask.is_some() {
             MASKED.fetch_add(u64::from(mask_host.is_some()), Relaxed);
         }
@@ -1574,7 +1592,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // The guides, decoded on this list right before the evaluation.
         let guides = match &rr_inputs {
-            Some((guides, _)) => match rr_guides(list, guides, render) {
+            Some((guides, camera)) => match rr_guides(list, guides, render, camera) {
                 Ok(outputs) => Some(outputs),
                 Err(why) => {
                     // An RR feature without guides is not evaluated: this
@@ -1637,6 +1655,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         if let Some((m, from)) = mask_moved {
             crate::barriers::title_transition(list, m, u32::MAX, NON_PIXEL_SHADER_RESOURCE, from);
+        }
+        // The mask tinted over the picture, where asked for (`crate::reactive`).
+        if succeeded(result)
+            && let Some(o) = crate::resource::host_resource(title_out)
+        {
+            crate::reactive::show_over(list, o, render, upscale);
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
@@ -1740,12 +1764,13 @@ fn rr_guides(
     list: &crate::host::HostList,
     guides: &crate::gbuffer::Guides,
     render: [u32; 2],
+    camera: &[[[f32; 4]; 4]; 2],
 ) -> Result<Arc<crate::rrdecode::Outputs>, &'static str> {
     let [albedo, normals, specular] = guides.targets.map(|t| input_resource(list, t));
     let (Some(albedo), Some(normals), Some(specular)) = (albedo, normals, specular) else {
         return Err("a G-buffer target has no host copy");
     };
-    crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render)
+    crate::rrdecode::record(list, [albedo, normals, specular], guides.albedo_srgb, render, camera)
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.
@@ -1861,6 +1886,9 @@ mod tests {
 
 /// Dispatches whose mask (`reactive_mask`) reached DLSS.
 static MASKED: AtomicU64 = AtomicU64::new(0);
+/// For the reactive and the transparency mask: dispatches that named none,
+/// one with no host copy, one with a host copy.
+static MASK_SEEN: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 
 /// (swizz) `LARP_DLSS_REACTIVE`: which of the title's FidelityFX masks DLSS gets as its
 /// "bias current colour" mask (`DLSS.Input.Bias.Current.Color.Mask`: where it is 1 the
@@ -1885,7 +1913,13 @@ fn reactive_mask() -> Option<usize> {
         );
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(60));
-            tracing::info!(masked = MASKED.load(Relaxed), "DLSS: dispatches given the title's mask in the first minute");
+            let seen = |i: usize| MASK_SEEN[i].iter().map(|n| n.load(Relaxed)).collect::<Vec<_>>();
+            tracing::info!(
+                masked = MASKED.load(Relaxed),
+                reactive = ?seen(0),
+                transparency = ?seen(1),
+                "DLSS: dispatches given the title's mask in the first minute (each mask: [not named, no host copy, there])"
+            );
         });
         which
     })

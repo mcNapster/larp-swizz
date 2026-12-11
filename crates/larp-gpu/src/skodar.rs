@@ -575,6 +575,55 @@ pub(crate) struct Frame<'a> {
     pub fov: f32,
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
+    /// The title's camera, as the layer's own DLSS frame generation gives it
+    /// (upstream larp #3838: without it the generated frames tear at a driven
+    /// car's bumper and wheels); `None`: the camera made of the field of view
+    /// alone, as before (Darner's way), also with `LARP_SKODAR_NO_CAMERA=1`.
+    pub camera: Option<CameraConstants>,
+}
+
+/// A frame's camera for Streamline: the matrices (rows are vectors), the
+/// camera's axes and position in the world, and its projection.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CameraConstants {
+    pub view_to_clip: abi::Float4x4,
+    pub clip_to_view: abi::Float4x4,
+    pub clip_to_prev_clip: abi::Float4x4,
+    pub prev_clip_to_clip: abi::Float4x4,
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub position: [f32; 3],
+    pub near: f32,
+    pub far: f32,
+    pub fov: f32,
+    pub aspect: f32,
+    /// No earlier camera to go from (the first frame, or after a cut).
+    pub reset: bool,
+}
+
+impl CameraConstants {
+    /// Every number finite (upstream's `camera_is_finite`): a camera with a
+    /// NaN or an infinity in it would spoil every generated frame.
+    pub fn finite(&self) -> bool {
+        let m = [self.view_to_clip, self.clip_to_view, self.clip_to_prev_clip, self.prev_clip_to_clip];
+        m.iter().flatten().flatten().all(|v| v.is_finite())
+            && [self.right, self.up, self.forward, self.position].iter().flatten().all(|v| v.is_finite())
+            && [self.near, self.far, self.fov, self.aspect].iter().all(|v| v.is_finite())
+    }
+}
+
+/// `LARP_SKODAR_NO_CAMERA=1`: the camera made of the field of view alone.
+pub(crate) fn camera_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_SKODAR_NO_CAMERA").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(
+            on = !off,
+            "Skodar frame generation: the title's camera given to DLSS-G (upstream #3838; LARP_SKODAR_NO_CAMERA=1 for the field of view alone)"
+        );
+        !off
+    })
 }
 
 const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -612,6 +661,9 @@ fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
 /// the camera stands at the origin and clip-to-previous-clip is the
 /// identity.
 fn constants(f: &Frame) -> abi::Constants {
+    if let Some(c) = f.camera.filter(CameraConstants::finite) {
+        return camera_constants(f, &c);
+    }
     let (near, far) = (f.planes[0].min(f.planes[1]), f.planes[0].max(f.planes[1]));
     let aspect = f.render[0].max(1) as f32 / f.render[1].max(1) as f32;
     let to_clip = projection(near, far, f.fov, aspect, f.depth_inverted);
@@ -642,6 +694,43 @@ fn constants(f: &Frame) -> abi::Constants {
         camera_motion_included: abi::TRUE,
         motion_vectors_3d: abi::FALSE,
         reset: abi::boolean(f.reset),
+        orthographic_projection: abi::FALSE,
+        motion_vectors_dilated: abi::FALSE,
+        motion_vectors_jittered: abi::boolean(f.vectors_jittered),
+        min_relative_linear_depth_object_separation: 40.0,
+    }
+}
+
+/// A frame's constants with the title's camera: as the layer's own DLSS
+/// frame generation gives them ([`crate::dlssfg`]).
+fn camera_constants(f: &Frame, c: &CameraConstants) -> abi::Constants {
+    let scale = |i: usize| {
+        let s = if f.vectors_scale[i] == 0.0 { f.vectors_size[i] as f32 } else { f.vectors_scale[i] };
+        s / f.vectors_size[i].max(1) as f32
+    };
+    abi::Constants {
+        base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+        camera_view_to_clip: c.view_to_clip,
+        clip_to_camera_view: c.clip_to_view,
+        clip_to_lens_clip: IDENTITY,
+        clip_to_prev_clip: c.clip_to_prev_clip,
+        prev_clip_to_clip: c.prev_clip_to_clip,
+        jitter_offset: f.jitter,
+        mvec_scale: [scale(0), scale(1)],
+        camera_pinhole_offset: [0.0, 0.0],
+        camera_pos: c.position,
+        camera_up: c.up,
+        camera_right: c.right,
+        camera_fwd: c.forward,
+        camera_near: c.near,
+        camera_far: c.far,
+        camera_fov: c.fov,
+        camera_aspect_ratio: c.aspect,
+        motion_vectors_invalid_value: 0.0,
+        depth_inverted: abi::boolean(f.depth_inverted),
+        camera_motion_included: abi::TRUE,
+        motion_vectors_3d: abi::FALSE,
+        reset: abi::boolean(f.reset || c.reset),
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(f.vectors_jittered),
@@ -832,4 +921,40 @@ pub fn shown_each() -> u32 {
 pub(crate) fn generating() -> u32 {
     let given = given();
     if given.on { given.count.min(most_unlocked(MOST.load(Relaxed))) } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera() -> CameraConstants {
+        let m = [[1.5, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 0.001, -1.0], [0.0, 0.0, 0.15, 0.0]];
+        CameraConstants {
+            view_to_clip: m,
+            clip_to_view: IDENTITY,
+            clip_to_prev_clip: IDENTITY,
+            prev_clip_to_clip: IDENTITY,
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+            position: [10.0, 20.0, 30.0],
+            near: 0.15,
+            far: 10000.0,
+            fov: 1.0,
+            aspect: 2.0,
+            reset: false,
+        }
+    }
+
+    #[test]
+    fn the_titles_camera_is_given_when_finite_and_not_otherwise() {
+        let c = camera();
+        assert!(c.finite());
+        let mut bad = c;
+        bad.clip_to_prev_clip[1][2] = f32::NAN;
+        assert!(!bad.finite());
+        let mut far = c;
+        far.far = f32::INFINITY;
+        assert!(!far.finite());
+    }
 }

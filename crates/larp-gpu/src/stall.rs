@@ -341,6 +341,7 @@ pub(crate) fn start() {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
+                freeze_stacks(frame, since.elapsed());
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
@@ -352,6 +353,54 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// The freeze catcher (`LARP_FREEZE_STACKS_MS`, 500 by default; 0 off;
+/// swizz): when no frame has begun for that long, every thread's stack once
+/// for that frame, so a freeze of a second or two in play (the hitch log's
+/// "rest": time outside the layer's own work) says where the title's
+/// threads were. Not in the first 90 s (loading), at most 12 a run and 15 s
+/// apart; each costs a few milliseconds of stopped threads, inside a frame
+/// already that late.
+fn freeze_stacks(frame: u64, without: std::time::Duration) {
+    static AFTER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let after = *AFTER.get_or_init(|| {
+        std::env::var("LARP_FREEZE_STACKS_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500)
+    });
+    let started = *STARTED.get_or_init(std::time::Instant::now);
+    if after == 0 || (without.as_millis() as u64) < after || started.elapsed().as_secs() < 90 {
+        return;
+    }
+    // A second look at twice the time, in the same freeze: what stayed where
+    // it was is what the frame waited on.
+    static SECOND: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let again = last.is_some_and(|(f, _)| f == frame);
+    if again {
+        let mut second = SECOND.lock().unwrap_or_else(|e| e.into_inner());
+        if *second == Some(frame) || (without.as_millis() as u64) < 2 * after {
+            return;
+        }
+        *second = Some(frame);
+    } else if last.is_some_and(|(_, at)| at.elapsed().as_secs() < 15) || COUNT.load(Relaxed) >= 12 {
+        return;
+    }
+    let Some(dump) = STACKS.get() else { return };
+    if !again {
+        *last = Some((frame, std::time::Instant::now()));
+    }
+    let n = COUNT.fetch_add(1, Relaxed) + 1;
+    tracing::warn!(
+        frame,
+        ms = without.as_millis() as u64,
+        n,
+        "freeze: no frame begun for {} ms; every thread's stack follows (LARP_FREEZE_STACKS_MS, {n} of at most 12)",
+        without.as_millis()
+    );
+    crate::cpusample::alone(*dump);
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,

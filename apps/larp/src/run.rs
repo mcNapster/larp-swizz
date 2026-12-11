@@ -180,6 +180,7 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -222,6 +223,9 @@ pub fn run(
     // No vignette when aiming or moving fast, no lens flare (LARP_NO_AIM_VIGNETTE, LARP_NO_LENS_FLARE).
     crate::effects::install(image.base(), image.info().size_of_image as usize);
     crate::weather::install(image.base(), image.info().size_of_image as usize);
+    // The dynamic weather and season fix (sov87; LARP_WEATHER_FIX=0 off,
+    // left out with LARP_WEATHER=classic).
+    crate::weather_dynamic::install(&hash, image.base());
     // Last of the hooks in the title's code, so that its byte checks see
     // what every other hook left: the record-set guard
     // (`LARP_RECSET_GUARD=report|1`; unset: nothing is changed). Only for

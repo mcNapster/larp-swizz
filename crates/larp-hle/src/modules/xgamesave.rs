@@ -65,6 +65,11 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+/// The number of blob names in the version's manifest (u32 LE), written
+/// before the manifest: a manifest cut at a string boundary still parses,
+/// with fewer names, and is refused by it. Not a number, so no blob file
+/// can have this name (larpcity/larp #5264, as GhostX 1.5.0 takes it).
+const BLOB_COUNT: &str = "blobs";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -217,6 +222,15 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
+        // A manifest cut at a string boundary still parses with fewer blob
+        // names: checked against the count written before it (#5264). A
+        // version made before the count has none and is taken as it is.
+        match std::fs::read(path.join(BLOB_COUNT)) {
+            Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
             match std::fs::metadata(path.join(b.to_string())) {
                 Ok(m) => Ok(ok && m.is_file()),
@@ -279,6 +293,7 @@ fn commit(
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     Ok(())
@@ -316,15 +331,34 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        // Every blob is read or nothing is moved: a blob left out here would
+        // be deleted with the old folder below. What cannot be read now
+        // (another program holds it) stays where it is, moved at a later
+        // open (GhostX 1.5.0).
+        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+            tracing::warn!(container = name, file = %what.display(), %e, "game save: not moved to the versioned layout yet");
+            None
+        };
+        let display = match std::fs::read_to_string(old.join(".display")) {
+            Ok(display) => display,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return refused(&old.join(".display"), e),
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(old).ok()? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return refused(old, e),
+            };
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            match std::fs::read(entry.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(e) => return refused(&entry.path(), e),
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -495,6 +529,25 @@ impl Update {
         }
         S_OK
     }
+}
+
+/// A newer version whose manifest was cut short (fewer blob names than
+/// its count) is not taken; the last complete one is.
+#[cfg(test)]
+#[test]
+fn a_manifest_cut_short_is_refused_by_its_blob_count() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-torn-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "torn");
+    commit(&dir, 1, "torn", "", &[("a", Source::Data(b"one")), ("b", Source::Data(b"two"))]).unwrap();
+    commit(&dir, 2, "torn", "", &[("a", Source::Data(b"new one")), ("b", Source::Data(b"new two"))]).unwrap();
+    // The second version's manifest as if cut after its first blob name.
+    std::fs::write(dir.join("v2").join(MANIFEST), manifest("torn", "", &["a"])).unwrap();
+    let c = Container { dir: dir.clone(), name: "torn".into() };
+    let blobs = read(&c, None).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(blobs.len(), 2);
+    assert_eq!(blobs[0].1, b"one");
 }
 
 #[cfg(test)]

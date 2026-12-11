@@ -1181,6 +1181,42 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if !out.is_empty() && libdeflate_on() {
+        thread_local! {
+            static DEFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+                std::cell::RefCell::new(libdeflater::Decompressor::new());
+        }
+        // libdeflate (Darner a2f351d8, as fork-nn, vodka and Sunset have it).
+        // A stream that fills the request exactly is taken; anything else
+        // (short, bad, or too long) is decoded again by zlib-rs below, which
+        // decides as before.
+        let out_len = out.len();
+        match DEFLATE.with_borrow_mut(|d| d.zlib_decompress(source, out)) {
+            Ok(n) if n == out_len => return Ok(n),
+            Ok(_) => {
+                SHORT_STREAMS.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {}
+        }
+    }
+    inflate_zlib_rs(source, out)
+}
+
+/// zlib chunks libdeflate decoded to less than their request (then decoded
+/// again by zlib-rs).
+static SHORT_STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `LARP_LIBDEFLATE=0`: zlib-rs alone, as before.
+fn libdeflate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LIBDEFLATE").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "dstorage: zlib chunks decoded by libdeflate (LARP_LIBDEFLATE=0: zlib-rs alone)");
+        on
+    })
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1420,5 +1456,41 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+
+    fn packed(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0; zlib_rs::compress_bound(data.len())];
+        let (packed, status) = zlib_rs::compress_slice(&mut out, data, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
+    #[test]
+    fn libdeflate_and_zlib_rs_decode_the_same() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8 ^ (i >> 9) as u8).collect();
+        let source = packed(&data);
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(inflate_into(&source, &mut out), Ok(data.len()));
+        assert_eq!(out, data);
+        let mut again = vec![0u8; data.len()];
+        assert_eq!(inflate_zlib_rs(&source, &mut again), Ok(data.len()));
+        assert_eq!(again, data);
+    }
+
+    #[test]
+    fn a_short_stream_is_still_decoded_and_a_long_one_refused() {
+        let data = vec![42u8; 1000];
+        let source = packed(&data);
+        let mut bigger = vec![0u8; 1500];
+        assert_eq!(inflate_into(&source, &mut bigger), Ok(1000));
+        assert_eq!(&bigger[..1000], &data[..]);
+        let mut smaller = vec![0u8; 999];
+        assert!(inflate_into(&source, &mut smaller).is_err());
+        assert!(inflate_into(&[1, 2, 3], &mut bigger).is_err());
     }
 }

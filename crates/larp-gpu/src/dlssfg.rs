@@ -233,7 +233,10 @@ fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 if crate::vendor::vendor() == crate::vendor::NVIDIA => Generator::Dlss,
         2 => Generator::Fsr,
-        3 => Generator::Skodar,
+        3 if can(Generator::Skodar) => Generator::Skodar,
+        // Skodar asked for in the menu but not loaded at the start: it comes
+        // at the next start; until then the generator that can, so frame
+        // generation stays on (below).
         // DLSS asked on another card (AMD, Intel), where it is not there: FSR's
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
@@ -309,6 +312,11 @@ pub fn status() -> String {
         return "Needs the layer's upscaler (DLSS or FSR) on.".to_owned();
     }
     let count = asked.min(most);
+    let later = if ASKED_GENERATOR.load(Relaxed) == 3 && generator != Generator::Skodar {
+        "Skodar from the next start (it loads only then); until then "
+    } else {
+        ""
+    };
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         format!("{}: taken at the title's next present.", generator.name())
     } else {
@@ -328,7 +336,7 @@ pub fn status() -> String {
     if asked > most {
         said.push_str(&format!(" Its most is {}x.", most + 1));
     }
-    said
+    format!("{later}{said}")
 }
 
 /// The version of FSR frame generation that runs: the one AMD's runtime
@@ -1612,6 +1620,8 @@ pub(crate) fn present(
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+/// The camera of the last frame given to Skodar's DLSS-G.
+static SKODAR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
@@ -1960,6 +1970,41 @@ fn present_skodar(
     if inputs.as_ref().is_some_and(|i| i.reset) {
         RESETS.fetch_add(1, Relaxed);
     }
+    // The title's camera for Streamline, as the layer's own DLSS-G gives it
+    // (upstream #3838); the earlier frame's for the clip-to-clip matrices.
+    let camera = {
+        let mut earlier = held(&SKODAR_EARLIER);
+        let view = inputs.as_ref().filter(|_| count > 0 && crate::skodar::camera_wanted()).and_then(|i| {
+            i.camera.as_ref().and_then(|camera| View::of(camera, i.planes, i.fov, i.depth_inverted))
+        });
+        match view {
+            None => {
+                *earlier = None;
+                None
+            }
+            Some(view) => {
+                let reset = earlier.is_none();
+                let before = earlier.unwrap_or(view);
+                let [right, up, forward, position] = view.axes();
+                *earlier = Some(view);
+                Some(crate::skodar::CameraConstants {
+                    view_to_clip: single(&view.to_clip),
+                    clip_to_view: single(&view.from_clip),
+                    clip_to_prev_clip: single(&view.clip_to_clip_of(&before)),
+                    prev_clip_to_clip: single(&before.clip_to_clip_of(&view)),
+                    right,
+                    up,
+                    forward,
+                    position,
+                    near: view.near,
+                    far: view.far,
+                    fov: view.fov,
+                    aspect: view.aspect,
+                    reset,
+                })
+            }
+        }
+    };
     let frame = inputs.as_ref().map(|i| crate::skodar::Frame {
         depth: &i.copies.depth,
         vectors: &i.copies.vectors,
@@ -1972,6 +2017,7 @@ fn present_skodar(
         fov: i.fov,
         depth_inverted: i.depth_inverted,
         vectors_jittered: i.vectors_jittered,
+        camera,
     });
     let on = crate::skodar::present(
         crate::reflex::presenting_frame(),
@@ -2017,6 +2063,7 @@ fn present_skodar(
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
     crate::skodar::resizing();
+    *held(&SKODAR_EARLIER) = None;
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.

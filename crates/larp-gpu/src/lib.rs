@@ -54,6 +54,8 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 mod gbuffer;
+mod reactive_trace;
+mod reactive;
 mod rrdecode;
 pub mod mfg_unlock;
 pub mod mfg_unlocker;

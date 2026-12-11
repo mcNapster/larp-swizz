@@ -171,7 +171,13 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                // `LARP_SHADER_SAVE_ONLY=<hash>,<hash>,...` (swizz): only those (the console
+                // program's hash, as LARP_CARD_TIMES names it).
+                let only = std::env::var("LARP_SHADER_SAVE_ONLY").ok();
+                let wanted = only.as_deref().is_none_or(|list| {
+                    list.split([',', ';', ' ']).any(|h| !h.is_empty() && self.hash.to_string().eq_ignore_ascii_case(h.trim()))
+                });
+                if wanted && let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);

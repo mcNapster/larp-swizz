@@ -10,6 +10,7 @@ mod defaults;
 mod display_mode;
 mod effects;
 mod weather;
+mod weather_dynamic;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -177,6 +178,28 @@ enum Console {
     SeriesS,
 }
 
+/// `LARP_DPI_AWARE=1` (swizz, off by default): the process is per-monitor
+/// DPI aware before any window is made. Without it, at a Windows scale
+/// above 100 % the system stretches the game's window as a bitmap (a
+/// 3440x1440 picture shown 4300x1800 at 125 %): softer, composited, never
+/// flipped straight to the screen. Aware, the window has the picture's own
+/// pixels (it looks smaller at a scale above 100 %: pick the resolution to
+/// match), and borderless fullscreen covers the monitor's real pixels.
+fn dpi_aware() {
+    if !std::env::var("LARP_DPI_AWARE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: a plain process setting, before any window exists.
+    let ok = unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) } != 0;
+    tracing::info!(ok, "window: per-monitor DPI aware (LARP_DPI_AWARE=1)");
+}
+
 fn main() -> Result<()> {
     agility::choose();
     // First, while no thread of ours exists and before anything reads a
@@ -184,6 +207,7 @@ fn main() -> Result<()> {
     let defaulted = defaults::apply();
     larp_core::logging::init();
     defaults::say(&defaulted);
+    dpi_aware();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

@@ -122,6 +122,19 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A top-level window without a sizing border or maximize button (swizz):
+/// the mouse, free on the title's menus, caught the border of a window
+/// smaller than the screen and resized it, and the window thread then spent
+/// a second or more in Windows' frame code while the frame waited
+/// (`LARP_WINDOW_RESIZE=1` keeps the border).
+fn fixed_size(parent: HWND, style: u32) -> u32 {
+    let keep = std::env::var("LARP_WINDOW_RESIZE").is_ok_and(|v| v.trim() == "1");
+    if !parent.is_null() || keep || style & wm::WS_CHILD != 0 {
+        return style;
+    }
+    style & !(wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX)
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -137,6 +150,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let style = fixed_size(parent, style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -163,6 +177,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let style = fixed_size(parent, style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -266,6 +281,64 @@ fn detach_ime(hwnd: HWND) {
 }
 
 extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // The window log (swizz, for the freezes where the window seemed to
+    // change size): a change of the window's size or place, of its monitor's
+    // DPI or mode, of its being active, and any message whose handling took
+    // 100 ms or more, with the time it took. `LARP_WINDOW_LOG=0` off.
+    let started = std::time::Instant::now();
+    let result = window_proc_inner(hwnd, message, wparam, lparam);
+    if window_log() {
+        note_window(hwnd, message, wparam, lparam, started.elapsed());
+    }
+    result
+}
+
+fn window_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WINDOW_LOG").map_or(true, |v| v.trim() != "0"))
+}
+
+fn note_window(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, took: Duration) {
+    let ms = took.as_secs_f64() * 1000.0;
+    match message {
+        wm::WM_WINDOWPOSCHANGED if lparam != 0 => {
+            // SAFETY: the system passes a WINDOWPOS with this message.
+            let p = unsafe { &*(lparam as *const wm::WINDOWPOS) };
+            if p.flags & (wm::SWP_NOSIZE | wm::SWP_NOMOVE) != (wm::SWP_NOSIZE | wm::SWP_NOMOVE) {
+                let mut client = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: a window of this thread.
+                unsafe { wm::GetClientRect(hwnd, &mut client) };
+                tracing::info!(
+                    x = p.x,
+                    y = p.y,
+                    width = p.cx,
+                    height = p.cy,
+                    client = ?(client.right - client.left, client.bottom - client.top),
+                    flags = format_args!("{:#x}", p.flags),
+                    ms = format_args!("{ms:.1}"),
+                    "window: moved or resized"
+                );
+            }
+        }
+        wm::WM_DPICHANGED => tracing::info!(dpi = wparam & 0xFFFF, ms = format_args!("{ms:.1}"), "window: its monitor's DPI changed"),
+        wm::WM_DISPLAYCHANGE => tracing::info!(
+            width = lparam & 0xFFFF,
+            height = (lparam >> 16) & 0xFFFF,
+            ms = format_args!("{ms:.1}"),
+            "window: the display mode changed"
+        ),
+        wm::WM_ACTIVATEAPP => tracing::info!(active = wparam != 0, ms = format_args!("{ms:.1}"), "window: the game became active or inactive"),
+        _ if ms >= 100.0 => tracing::warn!(message = format_args!("{message:#x}"), ms = format_args!("{ms:.1}"), "window: a message took long to handle"),
+        _ => {}
+    }
+}
+
+fn window_proc_inner(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,

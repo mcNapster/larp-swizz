@@ -490,8 +490,8 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //
 // The overlap buffer (word 8) is how one voice's consecutive contexts go
 // on from each other: the title copies it from one to the next. A context
-// with one keeps what its decoder carries there when its input runs out
-// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
+// with one keeps what its decoder carries when its input runs out (in
+// memory of ours, a token in the buffer: `save_carry`), instead of
 // flushing it into the output; a context enabled with one written so goes
 // on from it, so the seam is not decoded from a cold state. Only inside
 // the heap block holding the buffer.
@@ -634,56 +634,96 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
-/// The overlap buffer's layout: a tag, the channel count, a byte unused,
-/// each of two channels' last block length, then half a frame per channel,
-/// interleaved.
-const CARRY_TAG: [u8; 4] = *b"VXO1";
-const CARRY_HEADER: usize = 10;
+/// The overlap buffer is 256 bytes for mono and 512 for stereo
+/// (`SetShapeXmaOverlapAddBuffer`), and what lies behind it is the title's:
+/// this title keeps each context's output ring and then its overlap buffer
+/// in one block, the next context's ring right after. What a decoder carries
+/// (`xma::Carry`, half a frame per channel as floats) is more than a
+/// buffer holds: written there whole (522 or 1,034 bytes), it ran into the
+/// next context's ring, a crackle in another voice. So the carry is kept in
+/// memory of ours ([`CARRIES`]) and the buffer gets a 16-byte token naming
+/// it, which the title copies with the rest. From harp (hunch), Dec 10.
+///
+/// The token: a tag, the channel count, three bytes unused, the carry's number.
+const TOKEN_TAG: [u8; 4] = *b"VXO2";
+const TOKEN_BYTES: usize = 16;
 
-fn carry_bytes(channels: usize) -> usize {
-    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
+/// How many carries are kept, the newest ones. The title takes a token on
+/// as soon as it has taken the last output of the context that left it (a
+/// ring's worth at most), and this title has 350 contexts; a token older
+/// than this many others belongs to a voice that ended.
+const CARRIES_KEPT: usize = 1024;
+
+/// What decoders carried when their input ran out, by number: number `n`
+/// has the place `n % CARRIES_KEPT`, which a newer one takes over.
+struct Carries {
+    /// The number the next carry gets (none is 0).
+    next: u64,
+    /// Number, channels and carry.
+    kept: Vec<Option<(u64, usize, xma::Carry)>>,
 }
 
-/// Keeps what `decoder` carries in the context's overlap buffer: whether
-/// it was kept (there is a buffer, and its heap block holds all of it).
+static CARRIES: Mutex<Carries> = Mutex::new(Carries { next: 1, kept: Vec::new() });
+
+impl Carries {
+    /// Keeps `carry` of a decoder of `channels`; its number.
+    fn keep(&mut self, channels: usize, carry: xma::Carry) -> u64 {
+        if self.kept.is_empty() {
+            self.kept.resize_with(CARRIES_KEPT, || None);
+        }
+        let number = self.next;
+        self.next += 1;
+        self.kept[(number % CARRIES_KEPT as u64) as usize] = Some((number, channels, carry));
+        number
+    }
+
+    /// The carry with `number`, if it is still kept and of a decoder of
+    /// `channels`; it is kept no longer.
+    fn take(&mut self, number: u64, channels: usize) -> Option<xma::Carry> {
+        let place = self.kept.get_mut((number % CARRIES_KEPT as u64) as usize)?;
+        if !matches!(place, Some((kept, of, _)) if *kept == number && *of == channels) {
+            return None;
+        }
+        place.take().map(|(_, _, carry)| carry)
+    }
+}
+
+/// Keeps what `decoder` carries for the context after this one and leaves
+/// its token in the context's overlap buffer: whether it was kept (there
+/// is a buffer, in a heap block).
 fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
     let address = context.get(8);
-    let channels = decoder.channels();
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
+    let Some(out) = heap_bytes(address, TOKEN_BYTES) else {
         return false;
     };
-    let carry = decoder.carry();
-    out[..4].copy_from_slice(&CARRY_TAG);
+    let channels = decoder.channels();
+    let number = lock(&CARRIES).keep(channels, decoder.carry());
+    out[..4].copy_from_slice(&TOKEN_TAG);
     out[4] = channels as u8;
-    out[5] = 0;
-    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
-    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
-    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
-        pair.copy_from_slice(&s.to_le_bytes());
-    }
+    out[5..8].fill(0);
+    out[8..].copy_from_slice(&number.to_le_bytes());
     true
 }
 
-/// A decoder that goes on from what the context's overlap buffer holds, if
-/// a context of the same channels kept it there; the tag is cleared, so a
-/// buffer is gone on from once.
+/// A decoder that goes on from the carry whose token the context's overlap
+/// buffer holds, if a context of the same channels left it; the token is
+/// cleared and the carry kept no longer, so one is gone on from once.
 fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
     let address = context.get(8);
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, carry_bytes(channels))?;
-    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
+    let bytes = heap_bytes(address, TOKEN_BYTES)?;
+    if bytes[..4] != TOKEN_TAG || usize::from(bytes[4]) != channels {
         return None;
     }
-    let carry = xma::Carry {
-        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
-        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
-    };
+    let mut number = [0u8; 8];
+    number.copy_from_slice(&bytes[8..]);
     bytes[..4].fill(0);
+    let carry = lock(&CARRIES).take(u64::from_le_bytes(number), channels)?;
     let mut decoder = xma::Decoder::new(channels, rate);
     decoder.resume(&carry).then_some(decoder)
 }
@@ -2963,8 +3003,8 @@ mod coprocessor_tests {
         // Six frames, and no tail: it went to the buffer.
         assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);
         // SAFETY: the buffer just allocated.
-        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), carry_bytes(1)) };
-        assert_eq!((&kept[..4], kept[4]), (&CARRY_TAG[..], 1));
+        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), TOKEN_BYTES) };
+        assert_eq!((&kept[..4], kept[4]), (&TOKEN_TAG[..], 1));
 
         // The next context, given the same buffer, goes on from it; once.
         let mut next = [0u32; 16];

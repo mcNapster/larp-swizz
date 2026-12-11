@@ -192,6 +192,18 @@ static STORE: OnceLock<Store> = OnceLock::new();
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
+/// Stops taking entries and drops the ones queued (larpcity/larp #3292, as
+/// GhostX 1.5.0 takes it): before, a store that failed to open kept what
+/// was queued while it loaded, decoded bytes held for the rest of the run.
+/// Under the queue's lock, so no entry is pushed after the clearing
+/// (`put` looks under it).
+fn stop_writing(store: &Store) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    WRITING.store(false, Relaxed);
+    // Each entry's `Kept` gives its bytes back to `PENDING` as it drops.
+    queue.clear();
+}
+
 pub(crate) fn open(dir: PathBuf) {
     let cap = std::env::var("LARP_DSTORAGE_CACHE_GB")
         .ok()
@@ -226,6 +238,7 @@ pub(crate) fn open(dir: PathBuf) {
                 }
                 Err(error) => {
                     STATE.store(FAILED, Relaxed);
+                    stop_writing(store);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
@@ -784,7 +797,12 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
+        let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !WRITING.load(Relaxed) || STATE.load(Relaxed) == FAILED {
+            return;
+        }
+        queue.push_back(entry);
+        drop(queue);
         store.wake.notify_one();
     }
 

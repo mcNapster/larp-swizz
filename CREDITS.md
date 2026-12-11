@@ -17,12 +17,9 @@ Third-party code shipped by larp:
 - `xtask/` (asset-policy check, git hook) is ours, from DropItLikeItsHot.
 - `package/configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin/configure.ps1`, `bin/launch.ps1` are CNF's, verbatim
   from larp's release package (the tester package, `scripts/package-testers.ps1`, ships them as larp's does).
-- `launcher/` and `scripts/build-launcher.ps1` (the larp launcher) are ours, from DropItLikeItsHot's DILIH launcher
-  (`launcher/Launcher.cs`, `scripts/build-launcher.ps1`): its theme, controls, options rows and `launcher.ini` taken
-  over, its settings remade for larp's `LARP_*` variables.
-- Titan One (Rodrigo Fuenzalida, SIL Open Font License 1.1: `launcher/fonts/OFL.txt`): `launcher/fonts/TitanOne-Regular.ttf`,
-  embedded in the larp-nerr launcher for its headings, menu and start button. Where Pricedown (Typodermic) is installed
-  the launcher uses that instead; Pricedown itself is not shipped (its licence does not allow embedding in software).
+- `swizz-launcher/` (the Larp Swizz launcher, `larpswizz.exe`) and `scripts/build-launcher.ps1` are ours. The earlier
+  launcher (from DropItLikeItsHot's DILIH launcher), its updater and the Titan One font it embedded are no longer in
+  the tree.
 - Ray-tracing position fetch (`LARP_RT_POSITION_FETCH`: `crates/larp-gpu/src/posfetch.rs`,
   `xtask posfetch610`) is ported from DropItLikeItsHot's prototype (branch `feat/rt-position-fetch`,
   commit 42d3b0ad9, `dilih-gpu` `hwrt/posfetch.rs`). The preview runtime and compiler it uses (Agility SDK
@@ -173,7 +170,7 @@ From gamingwithhomie/larp 1.2.0 (GPL-3.0), hand-ported:
   (`NonUniformResourceIndex`) instead of one lane's descriptor for all.
 - the idea and format of its F10 settings export and import (`settings/share.rs`: one `.ini` with
   `[larp-settings]` format and version, nothing machine-specific), written anew for our menu and bindings.ini
-  (`crates/larp-hle/src/settings/share.rs`, F10's Share page) and the launcher (`launcher/Share.cs`).
+  (`crates/larp-hle/src/settings/share.rs`, F10's Share page); the earlier launcher's Share page is no longer in the tree.
 
 From cnf-extras (`public-package-7dec`, a patch against larp 67a25de, GPL-3.0-or-later), by MackarelGhost:
 - `LARP_VIEW_SHAPES` (on; `0` off): views of per-frame memory named by a ring of slots with epochs instead of shapes
@@ -259,6 +256,41 @@ From larp-frontier (v2026.12.07.03 source, GPL-3.0-or-later):
 - `LARP_EVEN_PACING=1` (launcher: Garage > Even frame starts): a frame never begins sooner than one interval after
   the last, not even to catch up after a late one, which frame generation showed as judder
   (`crates/larp-gpu/src/frame.rs`); by Zelbrad (VIda-LARP 6426a77), as larp-frontier ports it.
+- the console sampler's secondary LOD bias (where the title puts its upscaler's bias) reaching the host sampler, so
+  textures under DLSS/FSR are no longer sampled a level or two coarser (`level_bias` in
+  `crates/larp-gpu/src/sampler.rs`, with its tests); by mythical, from larp-frontier 6d88d32 (GitHub larp 6c72989 by
+  way of larp-xmem 255065e).
+- a sampler heap's linear samplers past the title's slots kept, not overwritten with point samplers by the null fill
+  (`null_fill_count` in `crates/larp-gpu/src/descriptor/host.rs`); by mythical, from larp-frontier effbb4b (GitHub
+  larp #4133 by way of larp-xmem 989c4f8).
+
+From GhostX 1.5.0 (git.gtahub.st/GhostX/GhostX, GPL-3.0-or-later), each from upstream larp:
+- a save version's blob count written before its manifest and checked against it, so a manifest cut short by a
+  crash is not taken (`BLOB_COUNT` in `crates/larp-hle/src/modules/xgamesave.rs`, larp #5264); and the move from the
+  old save layout made whole or not at all, so a blob another program holds is not lost.
+- a retired staged view's descriptor made null before its slot is given back (`null_for_retired`, `Drop for Kept`,
+  the frame sets' drop in `crates/larp-gpu/src/descriptor/`, larp #5145).
+- the DirectStorage store dropping what was queued when it fails to open (`stop_writing` in
+  `crates/larp-hle/src/modules/dstorage/store.rs`, larp #3292).
+- the title's fence wait as a short spin then `WaitOnAddress`, woken when the fence moves (`fence_wait` in
+  `apps/larp/src/hooks.rs`, `crates/larp-gpu/src/fence.rs`; `LARP_OPT_FENCE_WAIT=0` off; larp #4477).
+
+From thanos-larp v5.6.0 (LovelyCrybaby, GPL-3.0-or-later):
+- the dynamic weather and season fix (`apps/larp/src/weather_dynamic.rs`, its sites in `crates/larp-game/src/hooks.rs`
+  `Weather`; `LARP_WEATHER_FIX=0` off): by sov87 (github.com/sov87/larp-weather-fix 4a675df), as GimzzyLarp 4.5.1
+  ships it and thanos-larp ports it.
+- an XMA decoder's carried overlap kept at full precision, not clipped to 16 bits (`Carry` in
+  `crates/larp-formats/src/xma.rs`), from larp #4912.
+- a VALU result written to a scalar code past the machine's refused (`add_regs` in `crates/larp-shader/src/ir.rs`,
+  larp #4293); a remembered "next page readable" answer forgotten after 4096 uses (`Answers` in
+  `crates/larp-loader/src/console_insn.rs`, larp #4362).
+- the alias pool at 4 GiB less a page (`ALIAS_PAGES` in `apps/larp/src/hooks.rs`), from larp #4585
+  (gamingwithhomie).
+
+From harp (hunch, the Dec 10 shared build's source, GPL-3.0-or-later):
+- an XMA voice's decoder carry kept in memory of ours with a 16-byte token in the title's overlap buffer, instead of
+  the carry written whole (up to 1,034 bytes) into a 256- or 512-byte buffer and over the next context's output ring
+  (`Carries`, `save_carry`, `resume_carry` in `crates/larp-hle/src/modules/audio.rs`).
 
 From larp-dan (`larp-dan-src` of 2026-12-07, GPL-3.0-or-later; its CREDITS names no author for it):
 - the shallow-water simulation's set A zeroed on the card when the title clears it through CPU pointers that here

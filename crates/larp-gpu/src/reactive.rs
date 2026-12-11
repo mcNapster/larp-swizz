@@ -1,0 +1,484 @@
+//! (swizz) A reactive mask of our own for DLSS (`LARP_DLSS_AUTO_REACTIVE=1`).
+//!
+//! The title hands its upscaler neither of FidelityFX's masks (`crate::dlss`,
+//! `MASK_SEEN`: every dispatch names none), so DLSS takes its see-through
+//! particles (smoke, fire, water spray), which draw no motion of their own,
+//! for solid surfaces: their history smears into blobs, and frame generation
+//! moves them as the surface behind them. The mask says where the current
+//! frame's colour is to be taken over the history.
+//!
+//! Made as FidelityFX makes it from two pictures (`ffxFsr3UpscalerGenerateReactiveMask`):
+//! the picture before the see-through draws and the picture DLSS gets; where
+//! they differ, the draws went over. The title's frame, read with
+//! `crate::reactive_trace` (2026-12-10, at a waterfall): its particles are the
+//! draws into the upscaled picture whose first target blends one plus the
+//! target times the second source's colour (`HostPipeline::particles`), in
+//! host lists of their own, after the lit scene, its additive lights and its
+//! water. So the picture is copied ahead of the first host list of a frame
+//! that draws one ([`before_list`], at submission, where the lists' order and
+//! the picture's layout are known), and compared at the upscaler's dispatch
+//! ([`mask`]). A frame with no such list has the picture copied ahead of the
+//! dispatch's own list: an empty mask.
+//!
+//! `LARP_DLSS_REACTIVE_SHOW=1`: the mask tinted over the upscaled picture
+//! (magenta), to see what it takes.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::s;
+
+/// `LARP_DLSS_AUTO_REACTIVE=1`.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DLSS_AUTO_REACTIVE").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, show = show(), "DLSS: a reactive mask of our own for the see-through particles (LARP_DLSS_AUTO_REACTIVE)");
+        on
+    })
+}
+
+/// `LARP_DLSS_REACTIVE_SHOW=1`.
+fn show() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DLSS_REACTIVE_SHOW").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The upscaler's colour input (title resource) at its last dispatch.
+static COLOUR: AtomicUsize = AtomicUsize::new(0);
+/// Host lists with a particle draw into it, not yet submitted.
+static MARKED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Host lists that record the upscaler's dispatch, not yet submitted.
+static DISPATCHING: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// The picture was copied for the frame being submitted.
+static COPIED: AtomicBool = AtomicBool::new(false);
+/// Counts for the log: frames copied ahead of particles, frames without.
+static WITH: AtomicU64 = AtomicU64::new(0);
+static WITHOUT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The last list this thread marked: one lock a list, not one a draw.
+    static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+fn add(set: &Mutex<Option<HashSet<u64>>>, id: u64) {
+    set.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(id);
+}
+
+fn take(set: &Mutex<Option<HashSet<u64>>>, id: u64) -> bool {
+    set.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|s| s.remove(&id))
+}
+
+/// A draw recorded on host list `list` into the title's `targets` with its
+/// pipeline `pipeline` (title object).
+pub(crate) fn drawn(list: u64, targets: &[usize], pipeline: usize) {
+    if !on() {
+        return;
+    }
+    let colour = COLOUR.load(Relaxed);
+    if colour == 0 || targets.first() != Some(&colour) {
+        return;
+    }
+    if LAST.with(std::cell::Cell::get) == list {
+        return;
+    }
+    if crate::pipeline::host_pipeline(pipeline as crate::object::This).is_some_and(|p| p.particles) {
+        LAST.with(|l| l.set(list));
+        add(&MARKED, list);
+    }
+}
+
+/// The upscaler's dispatch with title resource `colour` as its input, recorded on host list `list`.
+pub(crate) fn dispatching(colour: usize, list: u64) {
+    if on() {
+        COLOUR.store(colour, Relaxed);
+        add(&DISPATCHING, list);
+    }
+}
+
+/// Before host list `list` goes to the card (under the submission lock, in
+/// order): whether the upscaled picture is to be copied ahead of it (the
+/// first list of the frame with particles, or the dispatch's own list in a
+/// frame with none), and the picture's host copy to copy.
+pub(crate) fn before_list(list: u64) -> Option<Arc<crate::resource::HostTexture>> {
+    if !on() {
+        return None;
+    }
+    let particles = take(&MARKED, list);
+    let dispatch = take(&DISPATCHING, list);
+    let copy = !COPIED.load(Relaxed) && (particles || dispatch);
+    if copy {
+        COPIED.store(true, Relaxed);
+        if particles { &WITH } else { &WITHOUT }.fetch_add(1, Relaxed);
+    }
+    if dispatch {
+        // The next lists are the next frame's.
+        COPIED.store(false, Relaxed);
+        let (with, without) = (WITH.load(Relaxed), WITHOUT.load(Relaxed));
+        if (with + without).is_power_of_two() && with + without >= 64 {
+            tracing::info!(with_particles = with, without, "DLSS reactive mask: frames");
+        }
+    }
+    if !copy {
+        return None;
+    }
+    let colour = COLOUR.load(Relaxed) as crate::object::This;
+    crate::resource::host_copy(colour)
+}
+
+/// Our copy of the picture before the particles, of the picture's
+/// description; and the mask at the render size.
+struct Textures {
+    picture: [u64; 2],
+    format: DXGI_FORMAT,
+    before: ID3D12Resource,
+    mask: ID3D12Resource,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Textures {}
+// SAFETY: as above.
+unsafe impl Sync for Textures {}
+
+static TEXTURES: Mutex<Option<Arc<Textures>>> = Mutex::new(None);
+static KEPT: Mutex<Vec<Arc<Textures>>> = Mutex::new(Vec::new());
+
+/// The state our copy rests in between uses: a copy's destination.
+const BEFORE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
+/// The mask's: read by a compute shader (DLSS's evaluation, our tint).
+const MASK_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+fn texture(
+    device: &ID3D12Device,
+    size: [u64; 2],
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: size[0],
+        Height: size[1] as u32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation into our own out value.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.ok()?;
+    let made = made?;
+    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+    Some(made)
+}
+
+/// Our textures for a picture like `picture` (its host copy).
+fn textures(picture: &ID3D12Resource) -> Option<Arc<Textures>> {
+    // SAFETY: a live texture.
+    let desc = unsafe { picture.GetDesc() };
+    let size = [desc.Width, u64::from(desc.Height)];
+    let mut slot = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = slot.as_ref().filter(|t| t.picture == size && t.format == desc.Format) {
+        return Some(t.clone());
+    }
+    let host = crate::host::host()?;
+    let made = Arc::new(Textures {
+        picture: size,
+        format: desc.Format,
+        before: texture(&host.device, size, desc.Format, D3D12_RESOURCE_FLAG_NONE, BEFORE_REST)?,
+        mask: texture(&host.device, size, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, MASK_REST)?,
+    });
+    tracing::info!(width = size[0], height = size[1], format = desc.Format.0, "DLSS reactive mask: textures made");
+    // Those replaced may still be read by lists in flight: kept for the run
+    // (a new picture size is rare).
+    if let Some(old) = slot.replace(made.clone()) {
+        KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(old);
+    }
+    Some(made)
+}
+
+/// Records on `list` (one of ours, open) the copy of the picture `host` (its
+/// host copy; the layouts the lists submitted so far left it in) into our
+/// copy before the particles; true if recorded. (Our textures live for the
+/// run: [`textures`] keeps those it replaces.)
+pub(crate) fn record_copy(list: &ID3D12GraphicsCommandList, host: &crate::resource::HostTexture) -> bool {
+    let Some(t) = textures(&host.texture) else { return false };
+    let (there, back) = crate::barriers::bracket(host, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(list, &there);
+    let location = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer; the location never releases it.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: an open list of ours; our copy rests as a copy's destination;
+    // the picture was just taken to a copy's source; the first level of each.
+    unsafe { list.CopyTextureRegion(&location(&t.before), 0, 0, 0, &location(&host.texture), None) };
+    crate::barriers::record_textures(list, &back);
+    true
+}
+
+// ---------------------------------------------------------------- the mask pass
+
+const GROUP: u32 = 8;
+const HEAPS: usize = 16;
+/// Views: the picture before, the picture now, the mask (unordered), the
+/// output (unordered, the tint).
+const VIEWS: u32 = 4;
+const ROOT: &str = "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0, numDescriptors=2))";
+
+const SOURCE: &str = r#"
+cbuffer Constants : register(b0)
+{
+    uint width;
+    uint height;
+    uint out_width;
+    uint out_height;
+};
+Texture2D<float4> before : register(t0);
+Texture2D<float4> now : register(t1);
+RWTexture2D<float> mask : register(u0);
+RWTexture2D<float4> output : register(u1);
+
+// As FidelityFX's generated reactive mask: both pictures tonemapped (a
+// reversible Reinhard by the brightest channel), the largest channel's
+// change; under a small threshold none, and never quite all (the history
+// still damps the noise of what is left).
+float3 tonemap(float3 c) { return c / (1.0 + max(max(c.r, c.g), max(c.b, 1e-4))); }
+
+[RootSignature(LARP_REACTIVE_ROOT)]
+[numthreads(8, 8, 1)]
+void larp_reactive_mask(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height)
+        return;
+    float3 a = tonemap(max(before[id.xy].rgb, 0.0));
+    float3 b = tonemap(max(now[id.xy].rgb, 0.0));
+    float3 d = abs(b - a);
+    float m = max(d.r, max(d.g, d.b)) * 2.0;
+    mask[id.xy] = m < 0.04 ? 0.0 : min(m, 0.9);
+}
+
+[RootSignature(LARP_REACTIVE_ROOT)]
+[numthreads(8, 8, 1)]
+void larp_reactive_show(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= out_width || id.y >= out_height)
+        return;
+    uint2 at = uint2(id.x * width / out_width, id.y * height / out_height);
+    float m = mask[at];
+    float4 c = output[id.xy];
+    output[id.xy] = float4(lerp(c.rgb, float3(4.0, 0.0, 4.0), m * 0.7), c.a);
+}
+"#;
+
+fn source() -> String {
+    format!("#define LARP_REACTIVE_ROOT \"{ROOT}\"\n{SOURCE}")
+}
+
+struct Pass {
+    root: ID3D12RootSignature,
+    mask: ID3D12PipelineState,
+    show: ID3D12PipelineState,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass() -> Option<&'static Pass> {
+    static MADE: OnceLock<Option<Pass>> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let host = crate::host::host()?;
+        let compile = |entry| match crate::host::compile(&source(), entry, s!("cs_5_1")) {
+            Ok(code) => Some(code),
+            Err(e) => {
+                tracing::warn!(error = %e, "DLSS reactive mask: the shader did not compile");
+                None
+            }
+        };
+        let (mask_code, show_code) = (compile(s!("larp_reactive_mask"))?, compile(s!("larp_reactive_show"))?);
+        // SAFETY: the code's own bytes, its root signature inside; plain creations.
+        let made = unsafe {
+            host.device.CreateRootSignature::<ID3D12RootSignature>(0, &mask_code).and_then(|root| {
+                let pso = |code: &[u8]| {
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    };
+                    host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc)
+                };
+                Ok(Pass { mask: pso(&mask_code)?, show: pso(&show_code)?, root })
+            })
+        };
+        match made {
+            Ok(p) => {
+                tracing::info!("DLSS reactive mask: the pass is made");
+                Some(p)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "DLSS reactive mask: the pass was not made");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+struct Heaps(Vec<ID3D12DescriptorHeap>);
+// SAFETY: as above.
+unsafe impl Send for Heaps {}
+static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
+static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+fn heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
+    let mut heaps = HEAP_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    while heaps.0.len() < HEAPS {
+        // SAFETY: plain creation.
+        let made = unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        };
+        heaps.0.push(made.ok()?);
+    }
+    Some(heaps.0[NEXT_HEAP.fetch_add(1, Relaxed) % HEAPS].clone())
+}
+
+/// The format a picture of `format` is read as (a typeless one by its float
+/// or unorm kind).
+fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        other => other,
+    }
+}
+
+/// Records on the title's host list `list`, ahead of the upscaler's
+/// evaluation, the mask from our copy and `now` (the picture's host copy,
+/// readable by a compute shader there) at `render`: the mask, in a state
+/// a compute shader reads, for DLSS. None where it cannot be made (the
+/// dispatch goes without, as before). The list holds what it names.
+pub(crate) fn mask(list: &crate::host::HostList, now: &ID3D12Resource, render: [u32; 2]) -> Option<ID3D12Resource> {
+    if !on() {
+        return None;
+    }
+    let pass = pass()?;
+    let t = textures(now)?;
+    let host = crate::host::host()?;
+    let device = &host.device;
+    let heap = heap(device)?;
+    let l = &list.list;
+    let words = [render[0], render[1], 0, 0];
+    // SAFETY: an open list; views of live textures in a heap no frame in
+    // flight reads (taken in turn); our textures go from their resting
+    // states to the dispatch's and back.
+    unsafe {
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
+        for (i, picture) in [&t.before, now].into_iter().enumerate() {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: read_format(t.format),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            };
+            device.CreateShaderResourceView(Some(picture), Some(&desc), at(i));
+        }
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        device.CreateUnorderedAccessView(Some(&t.mask), None::<&ID3D12Resource>, Some(&uav), at(2));
+        // (The tint's output view, written at [`show_over`]: a null one here.)
+        let null = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..uav };
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&null), at(3));
+        l.ResourceBarrier(&[
+            crate::host::transition(&t.before, BEFORE_REST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            crate::host::transition(&t.mask, MASK_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        l.SetDescriptorHeaps(&[Some(heap.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.mask);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        l.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+        l.ResourceBarrier(&[
+            crate::host::transition(&t.before, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, BEFORE_REST),
+            crate::host::transition(&t.mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, MASK_REST),
+        ]);
+    }
+    let mask = t.mask.clone();
+    list.hold(Box::new(t));
+    Some(mask)
+}
+
+/// With `LARP_DLSS_REACTIVE_SHOW=1`, after the evaluation: the mask at
+/// `render` tinted over `output` (the upscaled picture's host copy, in the
+/// unordered access layout the title hands it in) at `out`.
+pub(crate) fn show_over(list: &crate::host::HostList, output: &ID3D12Resource, render: [u32; 2], out: [u32; 2]) {
+    if !on() || !show() {
+        return;
+    }
+    let (Some(pass), Some(host)) = (pass(), crate::host::host()) else { return };
+    let Some(t) = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let device = &host.device;
+    let Some(heap) = heap(device) else { return };
+    let l = &list.list;
+    let words = [render[0], render[1], out[0], out[1]];
+    // SAFETY: as in [`mask`]; the output is in the unordered access layout.
+    unsafe {
+        // SAFETY: a live texture.
+        let format = output.GetDesc().Format;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: read_format(t.format),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), at(0));
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), at(1));
+        let uav = |f| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: f,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        device.CreateUnorderedAccessView(Some(&t.mask), None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R8_UNORM)), at(2));
+        device.CreateUnorderedAccessView(Some(output), None::<&ID3D12Resource>, Some(&uav(read_format(format))), at(3));
+        l.ResourceBarrier(&[crate::host::transition(&t.mask, MASK_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        // The evaluation's writes to the output before ours (every view's).
+        l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        }]);
+        l.SetDescriptorHeaps(&[Some(heap.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.show);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        l.Dispatch(out[0].div_ceil(GROUP), out[1].div_ceil(GROUP), 1);
+        l.ResourceBarrier(&[crate::host::transition(&t.mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, MASK_REST)]);
+    }
+    list.hold(Box::new(t));
+}

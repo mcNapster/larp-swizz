@@ -4858,6 +4858,8 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                    crate::reactive_trace::drawn(list.id(), &self.targets, self.depth, self.pipeline as usize);
+                    crate::reactive::drawn(list.id(), &self.targets, self.pipeline as usize);
                     true
                 }
                 Err(_) => false,
@@ -5344,7 +5346,13 @@ impl State {
             let from_before = from_before
                 && count == built.count
                 && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+                // Sized as a whole build sizes them (upstream #3844: a list
+                // carried from one of another size wrote past its records).
+                && built.words.len() == count.max(1) as usize
+                && built.at.len() == built.words.len()
+                && built.records.len() == built.entries.len()
+                && built.entries.iter().all(|e| ((e & tablefill::INDEX) as usize) < built.words.len());
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -6210,6 +6218,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::reactive_trace::drawn(list.id(), &self.targets, self.depth, self.pipeline as usize);
+            crate::reactive::drawn(list.id(), &self.targets, self.pipeline as usize);
             self.after_composite(list);
         }
         self.queried(list, ran);
@@ -6267,7 +6277,9 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                // In u64: `first + count` in u32 wraps past 4 billion and would pass
+                // (upstream #3546, Sunset f1cd647).
+                || (u64::from(first) + u64::from(count)) * stride > u64::from(v.size)
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangles: vertices outside their buffer, not drawn");
@@ -6382,6 +6394,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::reactive_trace::drawn(list.id(), &self.targets, self.depth, self.pipeline as usize);
+            crate::reactive::drawn(list.id(), &self.targets, self.pipeline as usize);
             self.after_composite(list);
         }
         self.queried(list, ran);
@@ -6628,6 +6642,8 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            crate::reactive_trace::drawn(list.id(), &self.targets, self.depth, self.pipeline as usize);
+            crate::reactive::drawn(list.id(), &self.targets, self.pipeline as usize);
         }
         true
     }

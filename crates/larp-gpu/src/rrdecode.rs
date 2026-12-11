@@ -33,11 +33,21 @@ const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
 );
 
-const ROOT: &str = "RootConstants(num32BitConstants=2, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))";
+const ROOT: &str = "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, numDescriptors=3), UAV(u0, numDescriptors=3))";
 
 const SOURCE: &str = r#"
 cbuffer Constants : register(b0)
 {
+    // The camera in the world (right, up, back: it looks down -back) and
+    // the projection's reciprocal scales; view_angle 0: the specular albedo
+    // as the G-buffer has it. (Each float3 starts a 16-byte row, as HLSL
+    // packs them.)
+    float3 right;
+    float inv_sx;
+    float3 up;
+    float inv_sy;
+    float3 back;
+    uint view_angle;
     uint width;
     uint height;
 };
@@ -63,6 +73,24 @@ float3 oct24(float4 t)
     return normalize(n);
 }
 
+// NVIDIA's DLSS-RR integration guide's specular albedo (after Ray Tracing
+// Gems, chapter 32): the average specular reflectance at a view angle, from
+// F0, alpha (roughness squared) and N.V.
+float3 env_brdf_approx2(float3 f0, float alpha, float nov)
+{
+    nov = abs(nov);
+    float4 X = float4(1.0, nov, nov * nov, nov * nov * nov);
+    float4 Y = float4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
+    float2x2 M1 = float2x2(0.99044, -1.28514, 1.29678, -0.755907);
+    float3x3 M2 = float3x3(1.0, 2.92338, 59.4188, 20.3225, -27.0302, 222.592, 121.563, 626.13, 316.627);
+    float2x2 M3 = float2x2(0.0365463, 3.32707, 9.0632, -9.04756);
+    float3x3 M4 = float3x3(1.0, 3.59685, -1.36772, 9.04401, -16.3174, 9.22949, 5.56589, 19.7886, -20.2123);
+    float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
+    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
+    bias *= saturate(f0.g * 50.0);
+    return mad(f0, max(0.0, scale), max(0.0, bias));
+}
+
 [RootSignature(LARP_RR_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_rr_decode(uint3 id : SV_DispatchThreadID)
@@ -72,10 +100,20 @@ void larp_rr_decode(uint3 id : SV_DispatchThreadID)
     albedo_out[id.xy] = float4(albedo_in[id.xy].rgb, 1.0);
     float4 t = normals_in[id.xy];
     // Red holds smoothness.
-    normal_roughness_out[id.xy] = float4(oct24(t), saturate(1.0 - t.x));
+    float3 n = oct24(t);
+    float roughness = saturate(1.0 - t.x);
+    normal_roughness_out[id.xy] = float4(n, roughness);
     float3 s = saturate(specular_in[id.xy].rgb);
     float3 a = 1.0 - s * s;
-    specular_out[id.xy] = float4(1.0 - a * a, 1.0);
+    float3 f0 = 1.0 - a * a;
+    if (view_angle != 0)
+    {
+        // The pixel's ray from the camera (unjittered centre), and N.V.
+        float2 ndc = float2((id.x + 0.5) / width * 2.0 - 1.0, 1.0 - (id.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x * inv_sx * right + ndc.y * inv_sy * up - back);
+        f0 = env_brdf_approx2(f0, roughness * roughness, dot(n, -ray));
+    }
+    specular_out[id.xy] = float4(f0, 1.0);
 }
 "#;
 
@@ -230,6 +268,48 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
     }
 }
 
+/// `LARP_RR_SPEC_ENVBRDF=1`: ray reconstruction's specular albedo at each
+/// pixel's view angle (NVIDIA's guide: `EnvBRDFApprox2(F0, roughness², N·V)`)
+/// instead of the G-buffer's F0 alone. Off by default until compared in game.
+fn view_angle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RR_SPEC_ENVBRDF").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "ray reconstruction: specular albedo at the view angle (LARP_RR_SPEC_ENVBRDF)");
+        on
+    })
+}
+
+/// The decode's root constants: the camera's axes in the world
+/// and its projection's reciprocal scales from `camera` (world to view and
+/// view to clip, row vectors: the view's axes are the first matrix's
+/// columns), whether the view angle is applied, then the size.
+fn constants(size: [u32; 2], camera: &[[[f32; 4]; 4]; 2], on: bool) -> [u32; 14] {
+    let [to_view, to_clip] = camera;
+    let column = |j: usize| [to_view[0][j], to_view[1][j], to_view[2][j]];
+    let (right, up, back) = (column(0), column(1), column(2));
+    let inv = |v: f32| if v.is_finite() && v != 0.0 { 1.0 / v } else { 0.0 };
+    let (sx, sy) = (inv(to_clip[0][0]), inv(to_clip[1][1]));
+    let usable = on && sx != 0.0 && sy != 0.0 && [right, up, back].iter().flatten().all(|v| v.is_finite());
+    let f = f32::to_bits;
+    [
+        f(right[0]),
+        f(right[1]),
+        f(right[2]),
+        f(sx),
+        f(up[0]),
+        f(up[1]),
+        f(up[2]),
+        f(sy),
+        f(back[0]),
+        f(back[1]),
+        f(back[2]),
+        u32::from(usable),
+        size[0],
+        size[1],
+    ]
+}
+
 /// Records the decode of `inputs` (host textures of the albedo, normals and
 /// specular targets, in a state a compute shader reads) into `list` for a
 /// `size` scene. Leaves the list's heaps, root signature and pipeline
@@ -240,6 +320,7 @@ pub(crate) fn record(
     inputs: [&ID3D12Resource; 3],
     albedo_srgb: bool,
     size: [u32; 2],
+    camera: &[[[f32; 4]; 4]; 2],
 ) -> Result<Arc<Outputs>, &'static str> {
     let pass = pass().ok_or("the guide decode pass is not made (yet)")?;
     let host = crate::host::host().ok_or("no host device")?;
@@ -279,7 +360,7 @@ pub(crate) fn record(
         }
         heaps.0[NEXT_HEAP.fetch_add(1, Ordering::Relaxed) % HEAPS].clone()
     };
-    let words = size;
+    let words = constants(size, camera, view_angle());
     let outs = [
         &outputs.albedo,
         &outputs.normal_roughness,
@@ -333,7 +414,7 @@ pub(crate) fn record(
         l.SetDescriptorHeaps(&[Some(heap.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
-        l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, uav, READ)));
@@ -406,6 +487,31 @@ mod tests {
         assert!(oct24(title_oct24([0.0, 0.0, -1.0]))[2] < -0.9999);
         // A cleared target decodes to a unit normal (straight down).
         assert!(oct24([0.0; 4])[2] < -0.9999);
+    }
+
+    #[test]
+    fn the_constants_name_the_cameras_axes_and_the_size_last() {
+        // World to view as `crate::dlssfg` makes it: the rows hold the
+        // axes' components (row vectors), so the axes are its columns.
+        let (right, up, back) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let mut to_view = [[0.0f32; 4]; 4];
+        for i in 0..3 {
+            to_view[i] = [right[i], up[i], back[i], 0.0];
+        }
+        to_view[3][3] = 1.0;
+        let mut to_clip = [[0.0f32; 4]; 4];
+        (to_clip[0][0], to_clip[1][1]) = (2.0, 4.0);
+        let w = super::constants([1920, 1080], &[to_view, to_clip], true);
+        let f = |i: usize| f32::from_bits(w[i]);
+        assert_eq!([f(0), f(1), f(2)], right);
+        assert_eq!(f(3), 0.5);
+        assert_eq!([f(4), f(5), f(6)], up);
+        assert_eq!(f(7), 0.25);
+        assert_eq!([f(8), f(9), f(10)], back);
+        assert_eq!(&w[11..], &[1, 1920, 1080]);
+        // No projection: the view angle is not applied.
+        assert_eq!(super::constants([8, 8], &[to_view, [[0.0; 4]; 4]], true)[11], 0);
+        assert_eq!(super::constants([8, 8], &[to_view, to_clip], false)[11], 0);
     }
 
     #[test]

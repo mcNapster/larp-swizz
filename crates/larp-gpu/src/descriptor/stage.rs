@@ -452,6 +452,12 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
+            // Each view's descriptor made null before its slot goes back:
+            // its resources are let go below (larpcity/larp #5145).
+            for f in &framed {
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+            }
             for &slot in &slots {
                 heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
@@ -748,6 +754,20 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // Before `Staged::drop` gives the slot back and retires the
+        // resource: its descriptor made null while both are still ours
+        // (larpcity/larp #5145).
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
+}
+
 pub(crate) struct Kept {
     staged: Staged,
     view: View,

@@ -810,12 +810,17 @@ impl Channel {
 }
 
 /// What a [`Decoder`] carries from one frame into the next.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Carry {
     /// Each channel's last block length (unused channels as new).
     pub block_len: [u16; 2],
-    /// Half a frame per channel, interleaved.
-    pub samples: Vec<i16>,
+    /// Half a frame per channel, interleaved: the last block's tail before
+    /// its window, as decoded. Not 16-bit samples: for loud audio the tail
+    /// goes past full scale (by up to 3 dB with a sine window), and the next
+    /// frame's window and overlap bring it back; clipped to 16 bits, the next
+    /// context's first half frame came out wrong, a click at the seam
+    /// (larp #4912, as thanos-larp v5.6.0 ports it).
+    pub samples: Vec<f32>,
 }
 
 /// Decodes the frames of one mono or stereo stream.
@@ -960,7 +965,7 @@ impl Decoder {
         let mut samples = Vec::with_capacity(FRAME_SAMPLES / 2 * self.channels);
         for i in 0..FRAME_SAMPLES / 2 {
             for c in 0..self.channels {
-                samples.push(to_i16(self.ch[c].out[i]));
+                samples.push(self.ch[c].out[i]);
             }
         }
         Carry {
@@ -983,7 +988,7 @@ impl Decoder {
             }
             self.ch[c].prev_block_len = len;
             for i in 0..FRAME_SAMPLES / 2 {
-                self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
+                self.ch[c].out[i] = carry.samples[i * self.channels + c];
             }
         }
         true
@@ -1522,12 +1527,28 @@ mod tests {
         let (mut a, mut b) = (Vec::new(), Vec::new());
         first.flush(&mut a);
         next.flush(&mut b);
-        assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1), "the same tail");
+        assert_eq!(a, b, "the same tail");
         assert!(a.iter().any(|&s| s != 0));
 
         assert!(!Decoder::new(1, 48_000).resume(&carry), "another channel count");
         let bad = Carry { block_len: [100, 256], ..carry };
         assert!(!Decoder::new(2, 48_000).resume(&bad), "not a block length");
+    }
+
+    /// A loud tail (past full scale before its window) is carried as it is,
+    /// not clipped to 16 bits.
+    #[test]
+    fn a_loud_tail_is_carried_unclipped() {
+        let mut first = Decoder::new(1, 48_000);
+        first.ch[0].prev_block_len = 512;
+        for i in 0..FRAME_SAMPLES / 2 {
+            first.ch[0].out[i] = 1.3 * (i as f32 / 30.0).sin();
+        }
+        let carry = first.carry();
+        assert!(carry.samples.iter().any(|&v| v > 1.0), "kept past full scale");
+        let mut next = Decoder::new(1, 48_000);
+        assert!(next.resume(&carry));
+        assert_eq!(next.ch[0].out[..FRAME_SAMPLES / 2], first.ch[0].out[..FRAME_SAMPLES / 2]);
     }
 
     /// Writes `value` as `n` bits, MSB first, at bit `pos`.

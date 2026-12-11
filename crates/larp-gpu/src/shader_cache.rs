@@ -59,8 +59,11 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            // The code without its comments and spacing (mythical-larp
+            // f1469d7): an edit to a comment keeps every translation.
+            let code = code_of(source);
+            hash.update(&(code.len() as u64).to_le_bytes());
+            hash.update(code.as_bytes());
         }
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
@@ -103,6 +106,112 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// Rust source without its comments, each run of spacing one space:
+/// what a translation follows from. Strings, raw strings and character
+/// literals are kept whole (a `//` in one is no comment); block comments
+/// nest, as Rust's do.
+fn code_of(source: &str) -> String {
+    let b = source.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut space = false;
+    let push = |out: &mut Vec<u8>, space: &mut bool, bytes: &[u8]| {
+        if *space && !out.is_empty() {
+            out.push(b' ');
+        }
+        *space = false;
+        out.extend_from_slice(bytes);
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            space = true;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            space = true;
+        } else if c.is_ascii_whitespace() {
+            space = true;
+            i += 1;
+        } else if c == b'r' && matches!(b.get(i + 1), Some(b'"') | Some(b'#'))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            // A raw string: r, hashes, a quote, to a quote and as many hashes.
+            let start = i;
+            let mut j = i + 1;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                push(&mut out, &mut space, &b[i..i + 1]);
+                i += 1;
+                continue;
+            }
+            let hashes = j - i - 1;
+            j += 1;
+            loop {
+                match b.get(j) {
+                    None => break,
+                    Some(b'"') if b[j + 1..].iter().take(hashes).filter(|&&h| h == b'#').count() == hashes
+                        && b.len() >= j + 1 + hashes =>
+                    {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            push(&mut out, &mut space, &b[start..j.min(b.len())]);
+            i = j;
+        } else if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+            push(&mut out, &mut space, &b[start..i]);
+        } else if c == b'\'' {
+            // A character literal ('x', '\n', '\u{..}'), else a lifetime.
+            let end = if b.get(i + 1) == Some(&b'\\') {
+                b[i + 2..].iter().position(|&x| x == b'\'').map(|p| i + 3 + p)
+            } else {
+                // One character of any width, then the closing quote.
+                let len = source[i + 1..].chars().next().map_or(0, char::len_utf8);
+                (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 2 + len)
+            };
+            let end = end.unwrap_or(i + 1);
+            push(&mut out, &mut space, &b[i..end]);
+            i = end;
+        } else {
+            // Up to the next byte that may start something else.
+            let start = i;
+            i += 1;
+            while i < b.len() && !matches!(b[i], b'/' | b'"' | b'\'' | b'r') && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push(&mut out, &mut space, &b[start..i]);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// This translator's key ([`build`]) as hex: what a precompile filled the
@@ -496,4 +605,18 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+mod code_of_tests {
+    use super::code_of;
+
+    #[test]
+    fn comments_and_spacing_leave_the_key_and_code_does_not() {
+        let a = "fn x() { // hi\n  let s = \"a // b\"; /* c /* d */ e */ let c = '/'; let l: &'a str = r#\"x\"y\"#; }";
+        let b = "fn x() {\n let s = \"a // b\";   let c = '/'; let l: &'a str = r#\"x\"y\"#; } // other";
+        assert_eq!(code_of(a), code_of(b));
+        assert_ne!(code_of(a), code_of(&a.replace("a // b", "a // c")));
+        assert_ne!(code_of(a), code_of(&a.replace("let s", "let t")));
+    }
 }

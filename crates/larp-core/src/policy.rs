@@ -10,10 +10,15 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".larp-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
+/// The source tree this binary was compiled from. None in a build made with
+/// `LARP_HIDE_BUILD_ROOT` set (a release: the builder's folder, and with it
+/// their user name, stays out of the binary); the marker check still holds.
+fn compiled_workspace_root() -> Option<PathBuf> {
+    if option_env!("LARP_HIDE_BUILD_ROOT").is_some() {
+        return None;
+    }
     // crates/larp-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,7 +44,7 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
+    if let Some(Ok(root)) = compiled_workspace_root().map(std::fs::canonicalize)
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
     {

@@ -636,6 +636,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its first target blends as the title's see-through particles do:
+    /// one plus the target times the second source's colour (dual source:
+    /// the particle's light, and what it lets through). `crate::reactive`.
+    pub(crate) particles: bool,
 }
 
 /// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
@@ -747,6 +751,13 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
         tracing::warn!(?shaders, "host pipeline: none for this pipeline, {reason}");
     }
     None
+}
+
+/// `blend`'s first target adds the source to the target times the second
+/// source's colour: `crate::reactive`'s particles.
+fn particle_blend(blend: &D3D12_BLEND_DESC) -> bool {
+    let b = &blend.RenderTarget[0];
+    b.BlendEnable.as_bool() && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_SRC1_COLOR
 }
 
 impl HostPipeline {
@@ -1042,6 +1053,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                particles: false,
             });
         }
         let Some(g) = g else {
@@ -1119,6 +1131,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                particles: particle_blend(&g.blend),
             });
         }
 
@@ -1252,6 +1265,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            particles: particle_blend(&g.blend),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
