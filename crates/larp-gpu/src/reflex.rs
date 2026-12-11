@@ -61,7 +61,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -142,10 +142,56 @@ static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+/// Reflex's frame limiter: the title's frame-rate cap asked for (f64 bits, 0 none), and the limit
+/// last given (microseconds a shown frame, 0 none).
+static CAP: AtomicU64 = AtomicU64::new(0);
+static LIMIT_GIVEN: AtomicU32 = AtomicU32::new(0);
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
+}
+
+/// `LARP_REFLEX_LIMIT=1` (on, true, yes): the title's frames are paced by Reflex's frame limiter at
+/// the title's frame-rate cap ([`set_frame_cap`]), as NVIDIA asks for frame generation (its
+/// DLSS-G guide: other limiters "may not work or may produce unexpected results"); the title's
+/// own cap stays. Off unless set.
+fn limit_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_REFLEX_LIMIT")
+            .is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    })
+}
+
+/// Microseconds a frame for a cap of `fps` frames a second; 0 (no limit) for none.
+fn limit_of(fps: f64) -> u32 {
+    if fps.is_finite() && fps >= 1.0 { (1_000_000.0 / fps).round() as u32 } else { 0 }
+}
+
+/// The title's frame-rate cap as its settings stand (`larp_hle::settings`, at each apply): with
+/// `LARP_REFLEX_LIMIT`, Reflex's frame limiter at it from the next frame. 0: no cap.
+pub fn set_frame_cap(fps: f64) {
+    if limit_asked() {
+        CAP.store(if fps.is_finite() && fps > 0.0 { fps.to_bits() } else { 0 }, Relaxed);
+    }
+}
+
+/// The limit to give: the cap's frame time, divided by the frames shown to each of the title's
+/// where Streamline's DLSS frame generation shows them. Its limiter counts every frame it
+/// presents, the generated ones too, so a 30 fps cap at 3x is 90 shown (30 of the title's);
+/// given as the cap alone it held the title to 10.
+fn wanted_limit() -> u32 {
+    limit_of(f64::from_bits(CAP.load(Relaxed)) * f64::from(shown_each()))
+}
+
+/// The frames shown to each of the title's that Reflex's limiter counts: 1, or with Streamline's
+/// DLSS frame generation running, its generated ones and the title's.
+fn shown_each() -> u32 {
+    let dlss = crate::streamline::active() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss);
+    // Skodar's Streamline counts its generated frames the same way.
+    let skodar = crate::skodar::reflex_ready() && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Skodar);
+    if dlss || skodar { crate::dlssfg::generated_each() + 1 } else { 1 }
 }
 
 /// For the settings menu: how the mode stands now.
@@ -168,13 +214,15 @@ pub fn status() -> String {
 enum Backend {
     Nvapi(&'static Api),
     Streamline,
+    /// Streamline's Reflex and PCL as Skodar loaded them (`crate::skodar`).
+    Skodar,
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = WANTED.load(Relaxed);
-    if GIVEN.load(Relaxed) != wanted {
+    if GIVEN.load(Relaxed) != wanted || LIMIT_GIVEN.load(Relaxed) != wanted_limit() {
         give(wanted);
     }
     if !ACTIVE.load(Relaxed) {
@@ -182,6 +230,9 @@ fn api() -> Option<Backend> {
     }
     if crate::streamline::active() {
         return Some(Backend::Streamline);
+    }
+    if crate::skodar::reflex_ready() {
+        return Some(Backend::Skodar);
     }
     API.get()?.as_ref().ok().map(Backend::Nvapi)
 }
@@ -199,14 +250,24 @@ pub(crate) fn presenting_frame() -> u64 {
 fn give(wanted: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    let limit = wanted_limit();
+    if GIVEN.load(Relaxed) == wanted && LIMIT_GIVEN.load(Relaxed) == limit {
         return;
+    }
+    if LIMIT_GIVEN.swap(limit, Relaxed) != limit {
+        tracing::info!(
+            frame_limit_us = limit,
+            shown_fps = if limit > 0 { format!("{:.1}", 1_000_000.0 / f64::from(limit)) } else { "none".to_owned() },
+            shown_each = shown_each(),
+            "Reflex: frame limiter (LARP_REFLEX_LIMIT): the title's frame-rate cap times the frames shown to each \
+             of its frames (frame generation's included)"
+        );
     }
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
         // Through Streamline, whose markers DLSS-G needs whatever the mode:
         // they are given with the mode off too.
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
+        let given = crate::streamline::reflex_mode(u32::from(wanted), limit);
         if given {
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
@@ -219,8 +280,25 @@ fn give(wanted: u8) {
         GIVEN.store(wanted, Relaxed);
         return;
     }
+    if crate::skodar::reflex_ready() {
+        // Through Skodar's Streamline, whose frame generation sees only its
+        // own sleep and markers: given with the mode off too.
+        let status = crate::skodar::reflex_mode(u32::from(wanted), limit);
+        let given = status == 0;
+        if given {
+            tracing::info!(
+                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+                "Reflex: through Skodar's Streamline; the update thread sleeps before each game tick as it says"
+            );
+        } else {
+            tracing::warn!(status, "Reflex: Skodar's Streamline refused the mode (slReflexSetOptions); no sleep and no markers");
+        }
+        ACTIVE.store(given, Relaxed);
+        GIVEN.store(wanted, Relaxed);
+        return;
+    }
     // Off with NVAPI never loaded: nothing to tell the driver.
-    let api = if on { Some(API.get_or_init(load)) } else { API.get() };
+    let api = if on || limit > 0 { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
         None => false,
         Some(Err(why)) => {
@@ -235,7 +313,7 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
+                minimum_interval_us: limit,
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],
@@ -252,6 +330,9 @@ fn give(wanted: u8) {
                     boost,
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
+                true
+            } else if limit > 0 {
+                tracing::info!("Reflex: low latency mode off; the frame limiter's sleep before each game tick stays");
                 true
             } else {
                 tracing::info!("Reflex: low latency mode off");
@@ -303,6 +384,7 @@ pub(crate) fn interface() -> Result<Query, String> {
 
 fn load() -> Result<Api, String> {
     let host = crate::host::host().ok_or("no host device")?;
+    crate::vendor::nvidia_only()?;
     let query = interface()?;
     let find = |id: u32, name: &str| {
         // SAFETY: NVAPI's export ([`Query`]).
@@ -380,6 +462,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 fn mark(api: Backend, frame: u64, kind: Kind) {
     let given = match api {
         Backend::Streamline => crate::streamline::marker(kind as u32, frame),
+        Backend::Skodar => crate::skodar::reflex_marker(kind as u32, frame) == 0,
         Backend::Nvapi(api) => {
             let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
             // SAFETY: the host device and a structure of the version it names.
@@ -391,17 +474,62 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+/// `LARP_REFLEX_SLEEP=0` (off, false, no): no driver sleep before the game
+/// tick; the Reflex markers frame generation needs stay (larp 1.1.11).
+fn parse_sleep_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn sleep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        if !on {
+            tracing::info!("Reflex: the sleep before the game tick is off (LARP_REFLEX_SLEEP=0); its markers stay");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::parse_sleep_enabled;
+
+    #[test]
+    fn reflex_sleep_defaults_on_and_honors_off_words() {
+        assert!(parse_sleep_enabled(None));
+        assert!(parse_sleep_enabled(Some("")));
+        assert!(parse_sleep_enabled(Some("1")));
+        assert!(!parse_sleep_enabled(Some("0")));
+        assert!(!parse_sleep_enabled(Some("FALSE")));
+        assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn frame_limit_is_the_caps_frame_time() {
+        use super::limit_of;
+        assert_eq!(limit_of(30.0), 33_333);
+        assert_eq!(limit_of(40.0), 25_000);
+        assert_eq!(limit_of(60.0), 16_667);
+        assert_eq!(limit_of(0.0), 0);
+        assert_eq!(limit_of(f64::NAN), 0);
+        // With DLSS frame generation at 3x a 30 fps cap is 90 shown: 11.1 ms each.
+        assert_eq!(limit_of(30.0 * 3.0), 11_111);
+    }
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    {
+    if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
+            Backend::Skodar => crate::skodar::reflex_sleep(frame) == 0,
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
         };

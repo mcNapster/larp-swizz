@@ -66,6 +66,19 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Loop-invariant values computed once before the loop (swizz): an
+/// instruction of a loop's header without an effect (or a [`FIXED`] read)
+/// whose operands all come from outside the loop moves to the block that
+/// enters the loop, where that block only enters it. On by default
+/// (`emit::shader_opt` adds it when `LARP_SHADER_OPT` is unset); a value
+/// without 128 leaves it out.
+pub const HOIST: u32 = 128;
+/// With [`HOIST`]: lift every effect-free value of the header, arithmetic
+/// included. Without it only the reads are lifted (handles, constant
+/// buffers, resource sizes, constant tables and [`FIXED`] reads): those
+/// are what cost the loop each time round, and arithmetic lifted out only
+/// keeps more registers alive across it.
+pub const HOIST_ALL: u32 = 256;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -243,9 +256,115 @@ impl Module {
                 }
             }
         }
+        if passes & HOIST != 0 {
+            // Each round can free what the last one moved for the loop
+            // around it; a few rounds cover the nests the title has.
+            for _ in 0..4 {
+                if !self.hoist(passes) {
+                    break;
+                }
+            }
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// [`HOIST`]: one round over the module's loops. Returns whether
+    /// anything moved. Only from a loop's header, which runs whenever the
+    /// loop is entered, into the one block outside the loop that branches
+    /// to it and nowhere else: every value moved is computed exactly when
+    /// the loop is entered, before its first round, as it was in that
+    /// round. Exact.
+    fn hoist(&mut self, passes: u32) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // Immediate dominators from the tree; `dominates(a, b)` up b's chain.
+        let mut idom = vec![usize::MAX; n];
+        for (b, kids) in tree.children.iter().enumerate() {
+            for &k in kids {
+                idom[k] = b;
+            }
+        }
+        let dominates = |a: usize, mut b: usize| -> bool {
+            loop {
+                if a == b {
+                    return true;
+                }
+                if b == 0 || idom[b] == usize::MAX {
+                    return false;
+                }
+                b = idom[b];
+            }
+        };
+        let every = (passes & FIXED != 0) && !self.stores_to_buffers();
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                block_of[i as usize] = b;
+            }
+        }
+        let mut moved = false;
+        for &b in &tree.order {
+            for &h in successors(self.blocks[b].term).iter() {
+                if !dominates(h, b) {
+                    continue;
+                }
+                // The loop of back edge b -> h: what reaches b without h.
+                let mut body = vec![false; n];
+                body[h] = true;
+                let mut stack = vec![b];
+                while let Some(x) = stack.pop() {
+                    if body[x] {
+                        continue;
+                    }
+                    body[x] = true;
+                    stack.extend(tree.preds[x].iter().copied());
+                }
+                let outside: Vec<usize> = tree.preds[h].iter().copied().filter(|&p| !body[p]).collect();
+                if outside.len() != 1 {
+                    continue;
+                }
+                let pre = outside[0];
+                if successors(self.blocks[pre].term).iter().any(|&s| s != h) {
+                    continue;
+                }
+                let mut keep = Vec::new();
+                let mut lift = Vec::new();
+                for &i in &self.blocks[h].body.clone() {
+                    let class = self.class(&effects, i);
+                    let movable = (class == Effect::Pure && (passes & HOIST_ALL != 0 || self.lifted_read(i)))
+                        || (class == Effect::Reads && self.fixed_read(i, every));
+                    let mut invariant = movable;
+                    if invariant {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(a) = v {
+                                let at = block_of[a as usize];
+                                if at != usize::MAX && body[at] {
+                                    invariant = false;
+                                }
+                            }
+                        });
+                    }
+                    if invariant {
+                        block_of[i as usize] = pre;
+                        lift.push(i);
+                    } else {
+                        keep.push(i);
+                    }
+                }
+                if !lift.is_empty() {
+                    moved = true;
+                    self.blocks[h].body = keep;
+                    self.blocks[pre].body.extend(lift);
+                }
+            }
+        }
+        moved
     }
 
     /// Per function: what a call of it does.
@@ -409,6 +528,59 @@ impl Module {
         };
         let bits = self.int_bits(*ty)?;
         Some((bits, *x as u64 & mask(bits)))
+    }
+
+    /// The value of a 32-bit float that is a constant, given as one or as a
+    /// cast of an integer constant.
+    pub(crate) fn float_k(&self, v: V) -> Option<f32> {
+        let (v, cast) = match v {
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => (x, true),
+                _ => return None,
+            },
+            _ => (v, false),
+        };
+        let V::Const(i) = v else { return None };
+        match &self.consts[i as usize].1 {
+            Const::Float(bits) if !cast => Some(f32::from_bits(*bits)),
+            Const::Int(_) if cast => {
+                let (bits, x) = self.int_k(v)?;
+                (bits == 32).then_some(f32::from_bits(x as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is taken as a number and no infinity (`LARP_LEGACY_FINITE`, from Darner's
+    /// `assumed_finite`): a finite constant, a constant buffer, texture or buffer read, a sum,
+    /// product or select of such values (an overflow to infinity taken not to happen), or
+    /// another lane's copy of one; `depth` instructions deep at most. An assumption, not a
+    /// proof: a float texture or buffer can hold an infinity or NaN.
+    pub(crate) fn assumed_finite(&self, v: V, depth: u32) -> bool {
+        if self.float_k(v).is_some_and(f32::is_finite) {
+            return true;
+        }
+        let (Some(depth), V::Inst(i)) = (depth.checked_sub(1), v) else { return false };
+        let of = |x: V| self.assumed_finite(x, depth);
+        let opcode = |args: &[V]| args.first().and_then(|a| self.int_k(*a)).map(|k| k.1);
+        let inst = &self.insts[i as usize];
+        // (integer arithmetic on a float's bits makes any bits)
+        let float = self.int_bits(inst.ty).is_none();
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Extract(V::Inst(j), _) => match &self.insts[*j as usize].op {
+                // cbufferLoadLegacy; sample, load and gather; bufferLoad, rawBufferLoad
+                Op::Call(_, args) => matches!(opcode(args), Some(59..=66 | 73 | 68 | 139)),
+                _ => false,
+            },
+            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if float => of(*a) && of(*b),
+            Op::Select(_, a, b) => of(*a) && of(*b),
+            // WaveReadLaneAt/First, QuadReadLaneAt, QuadOp: a lane read moves a value, it makes none.
+            Op::Call(_, args) if args.len() >= 2 && matches!(opcode(args), Some(117 | 118 | 122 | 123)) => {
+                of(args[1])
+            }
+            _ => false,
+        }
     }
 
     /// The constant `x` of the integer type `ty`, kept sign-extended as
@@ -658,6 +830,26 @@ impl Module {
             let name = name.strip_prefix("dx.op.").unwrap_or(name);
             name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
         })
+    }
+
+    /// [`HOIST`] without [`HOIST_ALL`]: whether the effect-free `i` is a
+    /// read worth lifting out of a loop: a handle, a constant buffer load,
+    /// a resource size, a load of a constant table (with its address), or
+    /// a field of one of these.
+    fn lifted_read(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Load(..) | Op::Gep(..) => true,
+            Op::Extract(v, ..) => matches!(*v, V::Inst(a) if matches!(self.insts[a as usize].op, Op::Call(..))),
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                name.starts_with("createHandle")
+                    || name.starts_with("annotateHandle")
+                    || name.starts_with("cbufferLoad")
+                    || name.starts_with("getDimensions")
+            }
+            _ => false,
+        }
     }
 
     /// [`FIXED`]: whether `i` reads a buffer the program cannot change:

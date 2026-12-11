@@ -1,3 +1,5 @@
 target/
-*.pdb
 
+# Local backups and built launchers
+*.before-*
+swizz-launcher/*.exe

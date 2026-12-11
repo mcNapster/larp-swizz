@@ -39,14 +39,23 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
+    Exposure,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// DLSS multi frame generation past 2x on RTX 40 cards (`larp_gpu::mfg_unlock`): 0 off, 1 on.
+    MfgUnlock,
+    /// MFG Unlocker, loaded at the start from `binmfg` (`larp_gpu::mfg_unlocker`): 0 off, 1 on; default on where it is there.
+    MfgUnlocker,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The title's first-person view (`larp_hle::firstperson`): 0 off,
+    /// 1 on.
+    FirstPerson,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -63,10 +72,14 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::MfgUnlock => Some("off"),
+            Target::MfgUnlocker => Some("on where bin/mfg/MFGUnlocker.dll is there"),
             Target::TextureDetail => Some("full"),
+            Target::FirstPerson => Some("off"),
         }
     }
 
@@ -79,9 +92,13 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::MfgUnlock
+            | Target::MfgUnlocker
+            | Target::TextureDetail
+            | Target::FirstPerson => false,
         }
     }
 }
@@ -168,7 +185,11 @@ impl Setting {
     /// nothing until the game is started again; what starts the game names
     /// it.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.when, When::Start(_))
+        // This fork keeps such options (the resolution) in the file and in
+        // F10 as well, marked "next start" there: the choice is kept for the
+        // next launch, and the environment's variable still wins over it.
+        let _ = self;
+        false
     }
 }
 
@@ -189,6 +210,10 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// Medium and up only (owner, 2026-12-06): the title's own value is Low. The 16 x 16 tile
+/// blocks on lit floors, walls and people are not this setting's doing (seen at Medium too);
+/// ISSUES.md tracks them.
+const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -224,20 +249,25 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. 7680x2160 and 5120x1440 (32:9)
+        // and 5120x2160 and 3440x1440 (21:9) and 3840x2400, 2880x1800 and 2560x1600 (16:10) are not in
+        // the title's list: `apps/larp` `display_mode`
+        // lists the one asked for in place of the list's last mode for that
+        // run (ported from Darner's `native_1440p::display_mode`).
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("7680x2160", size(7680, 2160)),
+            c("5120x2160", size(5120, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3440x1440", size(3440, 1440)),
+            c("2880x1800", size(2880, 1800)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
-            // Ultrawide: the title's 3840x2160 mode is made this size and
-            // its cameras widened (`apps/larp` ultrawide.rs); the
-            // interface stays 16:9 in the middle.
-            c("3440x1440", size(3440, 1440)),
-            c("2560x1080", size(2560, 1080)),
-            c("5120x1440", size(5120, 1440)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
@@ -259,9 +289,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off). dlss-rr: DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing). DLSS and dlss-rr on a card without them (AMD, Intel) give FSR.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dlss-rr", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -269,9 +299,16 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: dlaa 1.0, then 0.9, 0.85, 0.8 and 0.75, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
+            c("dlaa", 1.0),
+            // Between DLAA and quality: reflections and fine detail keep most
+            // of DLAA's look for a good part of its cost (swizz).
+            c("0.9", 0.9),
+            c("0.85", 0.85),
+            c("0.8", 0.8),
+            c("0.75", 0.75),
             c("quality", 2.0 / 3.0),
             c("balanced", 0.58),
             c("performance", 0.5),
@@ -303,12 +340,36 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "exposure",
+        page: Page::Picture,
+        label: "Exposure (EV)",
+        about: "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
+        target: Target::Exposure,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.75", -0.75),
+            c("-0.5", -0.5),
+            c("-0.25", -0.25),
+            c("0.0", 0.0),
+            c("+0.25", 0.25),
+            c("+0.5", 0.5),
+            c("+0.75", 0.75),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x). FSR makes one; DLSS on an RTX 40 card makes one unless DLSS multi frame generation is on, on RTX 50 what the card offers. Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -316,11 +377,31 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer). Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer), or Skodar: DLSS frame generation through NVIDIA Streamline as the larp-framegen build drives it (RTX 40 and 50; Streamline's files in the streamline folder; taken at the next start). Each works with either upscaler; DLSS on an AMD or Intel card gives FSR's.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("skodar", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "dlss_mfg_unlock",
+        page: Page::Picture,
+        label: "DLSS multi frame generation",
+        about: "On an RTX 40 card: lets DLSS frame generation make 3x to 6x, as the MFG Unlocker does (Streamline's maximum and one check of NVIDIA's model changed in memory; nothing changes if their versions do not match). Turning it on takes effect at the next start, as Streamline reads its maximum when it starts; turned off, frame generation stays at 2x for the rest of the run. RTX 40 has no hardware pacing for more than 2x: pacing and latency may be worse. RTX 50 cards have it already.",
+        target: Target::MfgUnlock,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSSG_UNLOCK"),
+    },
+    Setting {
+        key: "mfg_unlocker",
+        page: Page::Picture,
+        label: "MFG Unlocker",
+        about: "Someone else's mod (github.com/dashdogy/MFG-Unlocker, MIT), not included: put its release's MFGUnlocker.dll in bin/mfg. It brings DLSS multi frame generation to RTX 40, DLSS frame generation to RTX 30 and 20, and XeSS multi frame generation to other cards, through Streamline (Frame generator: dlss). Loaded at the start, before the game's device, so a change here takes effect at the next start; its own menu opens with F7. Loaded, the layer's own RTX 40 unlock stands aside. NVIDIA does not support what it does.",
+        target: Target::MfgUnlocker,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_MFG_UNLOCKER"),
     },
     Setting {
         key: "reflex",
@@ -341,6 +422,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too (LARP_FIRST_PERSON_KEY names another key, or off). Game build 1.0.2.1 only.",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
         key: "scaling_mode",
@@ -380,7 +471,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "motion_blur",
         page: Page::Picture,
         label: "Motion blur",
-        about: "The title's motion blur.",
+        about: "The title's motion blur. Off (or the game menu's slider at 0) runs as the least blur, under a pixel: fully off gives a blocky, black or broken picture here (LARP_MOTION_BLUR_ZERO=1 keeps it fully off).",
         // advancedGraphics.motionBlur: frame_settings_apply_motion_blur.
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,
@@ -486,7 +577,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
-    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
+    untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least.", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
@@ -495,7 +586,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows (default: Low; above Low they can leave blocky tiles).", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),

@@ -310,11 +310,19 @@ mod sampler {
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let fps = n as f32 * 1000.0 / sum;
+                let rate = format!("{fps:.0}");
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
+                    // The multiple as measured (shown over the title's rate), so
+                    // what runs shows: 3x to 6x with DLSS multi frame generation.
+                    let multiple = (shown as f32 / fps.max(1.0)).round();
+                    let shown = if multiple >= 2.0 {
+                        format!("({shown:.0} {multiple:.0}x)")
+                    } else {
+                        format!("({shown:.0})")
+                    };
                     let width = shown.chars().count() as u16;
                     head.push(span(after, shown, Tone::Rgb(GENERATED)));
                     after += width + 1;

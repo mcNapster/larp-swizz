@@ -11,18 +11,37 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// Asserts a struct's size and field offsets against the Xbox console ABI (from
+/// gamingwithhomie's larp, for `modules::apu`'s tests).
+#[cfg(test)]
+macro_rules! assert_layout {
+    ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
+        assert_eq!(::core::mem::size_of::<$t>(), $size, "size of {}", stringify!($t));
+        $(
+            assert_eq!(::core::mem::offset_of!($t, $field), $offset, "{}.{}", stringify!($t), stringify!($field));
+        )*
+    }};
+}
+
+pub mod awake;
 mod host;
+pub mod hookguard;
 pub mod modules;
+pub mod firstperson;
 pub mod mouselook;
-pub mod vehicle;
+pub mod prompts;
 mod registry;
 pub mod rainrange;
+pub mod recguard;
 pub mod runtime;
 pub mod settings;
+pub mod stallfeed;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
+pub use larp_gpu::fence::{opt_fence_wait, wait_on_address};
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
@@ -31,10 +50,12 @@ pub use larp_gpu::ffx;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
+pub use larp_gpu::cpus;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use larp_gpu::nvprofile;
+pub use larp_gpu::vendor;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

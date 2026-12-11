@@ -337,6 +337,12 @@ pub fn status() -> Option<String> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
+    if crate::dlssfg::skodar_asked() {
+        // Skodar (`crate::skodar`) loads Streamline itself: only one of them can.
+        let _ = API.set(Err("Skodar is the frame generator; it loads Streamline itself".to_owned()));
+        tracing::info!("Streamline: not set up here; Skodar is the frame generator and loads Streamline itself");
+        return;
+    }
     let found = API.get_or_init(|| load(device));
     match found {
         Ok(_) => tracing::info!(
@@ -378,6 +384,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
 
 fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    crate::vendor::nvidia_only()?;
     let dir = folder().ok_or("no folder for its files")?;
     let interposer = dir.join("sl.interposer.dll");
     if !interposer.is_file() {
@@ -479,11 +486,15 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
                  card)"
             ));
         }
+        // Streamline's maximum is cached by the plug-in start below: lifted
+        // first where the unlock is on (`crate::mfg_unlock`).
+        crate::mfg_unlock::before_streamline_start();
         // SAFETY: the host device, which lives as long as the process.
         let result = unsafe { set_device(device.as_raw()) };
         if result != 0 {
             return Err(format!("slSetD3DDevice: result {result}"));
         }
+        crate::mfg_unlock::after_streamline_start();
         let function = |feature: u32, name: &CStr| {
             let mut f = std::ptr::null_mut();
             // SAFETY: a feature number, a terminated name and the out pointer.
@@ -535,7 +546,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
-fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &std::path::Path) -> Result<(), String> {
     #[repr(C)]
     struct FileInfo {
         size: u32,
@@ -638,14 +649,14 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
-/// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
-/// False if Streamline refused it.
-pub(crate) fn reflex_mode(mode: u32) -> bool {
+/// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost; and its frame limiter,
+/// microseconds a frame (0 none). False if Streamline refused it.
+pub(crate) fn reflex_mode(mode: u32, frame_limit_us: u32) -> bool {
     let Some(api) = api() else { return false };
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,
@@ -755,6 +766,8 @@ static GIVEN: AtomicU32 = AtomicU32::new(0);
 /// for the presents after this; given only where it changes. Its resources
 /// are kept while it is off, so it comes back without a stall.
 pub(crate) fn dlssg(on: bool, count: u32) -> bool {
+    // More than one generated only once the model is unlocked, where that is asked (`crate::mfg_unlock`).
+    let count = if on { crate::mfg_unlock::allowed(count) } else { count };
     let Some(api) = api() else { return false };
     let key = 1 + u32::from(on) * 8 + count;
     if GIVEN.load(Relaxed) == key {

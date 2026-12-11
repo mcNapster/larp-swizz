@@ -151,6 +151,13 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Blending is on for any render target (the title's state).
+    pub(crate) fn blends(&self) -> bool {
+        let n = (self.targets.NumRenderTargets as usize).clamp(1, 8);
+        let per = self.blend.IndependentBlendEnable.as_bool();
+        (0..n).any(|i| self.blend.RenderTarget[if per { i } else { 0 }].BlendEnable.as_bool())
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -234,9 +241,44 @@ impl GraphicsState {
         true
     }
 
+    /// Dynamic depth bias (DelusionFix): a biased pipeline drawing to a
+    /// depth format checked against static rendering is made without its
+    /// bias, which the list sets (`RSSetDepthBias`), so shadow passes with
+    /// different biases share one host pipeline. The common zero-bias path
+    /// keeps its existing cache entry.
+    pub(crate) fn host_raster(&self, dynamic_bias: bool) -> (D3D12_RASTERIZER_DESC, Option<[f32; 3]>) {
+        let r = self.rasterizer;
+        let bias = [r.DepthBias as f32, r.DepthBiasClamp, r.SlopeScaledDepthBias];
+        if dynamic_bias
+            && matches!(
+                self.depth_format,
+                DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            )
+            && r.DepthBias.unsigned_abs() <= 1 << 24
+            && bias.iter().all(|v| v.is_finite())
+            && bias != [0.0; 3]
+        {
+            (
+                D3D12_RASTERIZER_DESC {
+                    DepthBias: 0,
+                    DepthBiasClamp: 0.0,
+                    SlopeScaledDepthBias: 0.0,
+                    ..r
+                },
+                Some(bias),
+            )
+        } else {
+            (r, None)
+        }
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
+        self.describe_raster(self.rasterizer)
+    }
+
+    fn describe_raster(&self, raster: D3D12_RASTERIZER_DESC) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -257,7 +299,7 @@ impl GraphicsState {
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
-            self.rasterizer,
+            raster,
             self.depth,
             self.strip_cut.0,
             self.topology.0,
@@ -267,10 +309,16 @@ impl GraphicsState {
         )
     }
 
-    /// The targets it draws to, as text: their formats and the depth
-    /// format (`make::listed`'s choice of quad mask variants).
-    pub(crate) fn target_set(&self) -> String {
-        format!("{:?} {}", self.targets, self.depth_format.0)
+    /// Whether the draws are a pass over the screen (DILIH's `screen_pass`):
+    /// no vertex input, no depth or stencil test, a target, triangles. Such
+    /// passes fill what later passes and frames read, so one is never
+    /// skipped while its pipeline is made (`make::ready`).
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -511,7 +559,51 @@ impl Stage {
     }
 }
 
+// Biased shadow pipelines made once for every bias (dynamic depth bias),
+// by name. A weak index lets the existing warm-and-release policy reclaim
+// driver objects (DelusionFix).
+type ShadowSlot = std::sync::Mutex<Option<ID3D12PipelineState>>;
+static SHADOWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<ShadowSlot>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn shadow_pipeline(
+    name: &str,
+    dynamic: bool,
+    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<(ID3D12PipelineState, Option<Arc<ShadowSlot>>)> {
+    if !dynamic {
+        return create().map(|pso| (pso, None));
+    }
+    let slot = {
+        let mut shadows = SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = shadows.get(name).and_then(std::sync::Weak::upgrade) {
+            slot
+        } else {
+            if shadows.len() == shadows.capacity() {
+                shadows.retain(|_, slot| slot.strong_count() != 0);
+            }
+            let slot = Arc::new(std::sync::Mutex::new(None));
+            shadows.insert(name.to_owned(), Arc::downgrade(&slot));
+            slot
+        }
+    };
+    let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let pso = match entry.as_ref() {
+        Some(pso) => pso.clone(),
+        None => {
+            let pso = create()?;
+            *entry = Some(pso.clone());
+            pso
+        }
+    };
+    drop(entry);
+    Ok((pso, Some(slot)))
+}
+
 pub(crate) struct HostPipeline {
+    /// The depth bias the list sets for this pipeline (dynamic depth bias).
+    pub(crate) depth_bias: Option<[f32; 3]>,
+    _shared_shadow: Option<Arc<ShadowSlot>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -544,6 +636,110 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its first target blends as the title's see-through particles do:
+    /// one plus the target times the second source's colour (dual source:
+    /// the particle's light, and what it lets through). `crate::reactive`.
+    pub(crate) particles: bool,
+}
+
+/// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
+/// pipelines are taken as refused by the host, as a driver that will not take them refuses
+/// them (`E_INVALIDARG`), without asking it: the first creation alone, or (`:all`) the
+/// retry too ([`retry_conservative`]). The hash's `:all`, if the program is listed.
+fn refusal_asked(hash: &str) -> Option<bool> {
+    static LISTED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| refusals(&std::env::var("LARP_REFUSE_PIPELINES").unwrap_or_default()))
+        .iter()
+        .find(|(h, _)| h == hash)
+        .map(|&(_, all)| all)
+}
+
+/// The entries of `LARP_REFUSE_PIPELINES`: 16-digit hashes, each with whether `:all` follows.
+fn refusals(value: &str) -> Vec<(String, bool)> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let (hash, all) = e.strip_suffix(":all").map_or((e, false), |h| (h, true));
+            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ok {
+                tracing::warn!(entry = e, "LARP_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
+            }
+            ok.then(|| (hash.to_ascii_lowercase(), all))
+        })
+        .collect()
+}
+
+/// After the host refused the pipeline of compute program `cs` (`first`): the pipeline
+/// made once more, under the same root signature, from the program's conservative
+/// translation (`larp_shader::emit::translate_conservative`: no wave-size pin where every
+/// host wave has that size), which binds what the first one does. Said loudly either way,
+/// with the program's name: a program without a host pipeline has its dispatches dropped,
+/// and what it would have written is then guarded against (`crate::indirect::guard`).
+fn retry_conservative(
+    cs: &Shader,
+    root: &ID3D12RootSignature,
+    root_blob: &[u8],
+    first: &windows::core::Error,
+) -> Option<ID3D12PipelineState> {
+    let host = host()?;
+    let name = super::make::entry_name(&cs.container).unwrap_or("?");
+    let give_up = |why: &str| {
+        tracing::error!(
+            hash = %cs.hash,
+            name,
+            first = %first,
+            "host pipeline: REFUSED, compute program left without a host pipeline: {why}; its dispatches are \
+             dropped and indirect executions are bounded from the first one on"
+        );
+        None
+    };
+    let t = cs.translated()?;
+    if t.replaced {
+        return give_up("its code is a replacement's, which has no conservative form");
+    }
+    let again = match crate::shader_cache::host_shader_conservative(&cs.container) {
+        Ok(again) => again,
+        Err(e) => return give_up(&format!("the conservative translation failed ({e})")),
+    };
+    if again.dxil == t.host.dxil {
+        return give_up("the conservative translation is the same (no wave-size pin it may leave out)");
+    }
+    if (larp_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..again.clone() }) != t.host {
+        return give_up("the conservative translation binds otherwise");
+    }
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: again.dxil.as_ptr().cast(), BytecodeLength: again.dxil.len() },
+        ..Default::default()
+    };
+    let blob = super::blobs::name("compute", root_blob, &[&again.dxil], "conservative");
+    let made = match refusal_asked(&cs.hash) {
+        Some(true) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+        // SAFETY: the description points at live data; the cached blob outlives the call.
+        _ => super::blobs::pipeline(&blob, "compute", |cached| unsafe {
+            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+        }),
+    };
+    match made {
+        Ok(pso) => {
+            tracing::warn!(
+                hash = %cs.hash,
+                name,
+                first = %first,
+                "host pipeline: REFUSED by the host, made again from the conservative translation (no wave-size pin); \
+                 the program runs"
+            );
+            Some(pso)
+        }
+        Err(e) => {
+            host.log_messages();
+            give_up(&format!("the conservative translation was refused too ({e})"))
+        }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -557,11 +753,27 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// `blend`'s first target adds the source to the target times the second
+/// source's colour: `crate::reactive`'s particles.
+fn particle_blend(blend: &D3D12_BLEND_DESC) -> bool {
+    let b = &blend.RenderTarget[0];
+    b.BlendEnable.as_bool() && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_SRC1_COLOR
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
+        let made = Self::build(shaders, g, quad, dynamic);
+        if dynamic && made.is_none() && !super::blobs::passed_over() {
+            return Self::build(shaders, g, quad, false);
+        }
+        made
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, dynamic: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -614,6 +826,14 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
+        // driver's refusal of each pipeline.
+        let caps = crate::hostcaps::of(&host.device);
+        for &(s, _, quad) in &stages {
+            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad)?.host.dxil)) {
+                return refuse(why, shaders);
+            }
+        }
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -621,6 +841,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // The static samplers' fixed places, for the blobs' names (`super::samplers`).
+        let mut sampler_places = Vec::new();
+        let mut samplers_unordered = false;
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
@@ -729,6 +952,10 @@ impl HostPipeline {
                     });
                 }
             }
+            match super::samplers::places(&t.static_samplers) {
+                Some(places) => sampler_places.extend(places),
+                None => samplers_unordered = true,
+            }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -748,13 +975,23 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        // From here the serialized root only names blobs; the driver has the
+        // root signature as it was. With a sampler outside the fixed order its
+        // place differs run to run: a name of this run alone, never read again.
+        root_blob.extend(sampler_places);
+        if samplers_unordered {
+            static RUN: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+            let run = RUN.get_or_init(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+            root_blob.extend(b"unordered samplers, run ");
+            root_blob.extend(run.to_le_bytes());
+        }
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -784,17 +1021,24 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
+            // `LARP_REFUSE_PIPELINES`: the refusal of a driver that will not take it, for tests.
+            let made = match refusal_asked(&shaders[0].hash) {
+                Some(_) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+                None => made,
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    retry_conservative(&shaders[0], &root, &root_blob, &e)?
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                depth_bias: None,
+                _shared_shadow: None,
                 compute: true,
                 mesh: false,
                 pso,
@@ -809,6 +1053,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                particles: false,
             });
         }
         let Some(g) = g else {
@@ -832,7 +1077,17 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let (raster, depth_bias) = g.host_raster(dynamic);
+        let mut state = g.describe_raster(raster);
+        if quad {
+            state.push_str(" quad mask");
+        }
+        let flags = if depth_bias.is_some() {
+            state.push_str(" dynamic depth bias");
+            D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS
+        } else {
+            D3D12_PIPELINE_STATE_FLAG_NONE
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -844,7 +1099,10 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let made = shadow_pipeline(&name, depth_bias.is_some(), || {
+                mesh_pipeline(&host.device, &root, code(0), code(1), g, raster, flags, sample_mask, depth_bounds, &name)
+            });
+            let (pso, shared) = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -857,6 +1115,8 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                depth_bias,
+                _shared_shadow: shared,
                 compute: false,
                 mesh: true,
                 pso,
@@ -871,6 +1131,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                particles: particle_blend(&g.blend),
             });
         }
 
@@ -900,7 +1161,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: raster,
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -917,6 +1178,7 @@ impl HostPipeline {
             RTVFormats: g.targets.RTFormats,
             DSVFormat: g.depth_format,
             SampleDesc: g.samples,
+            Flags: flags,
             ..Default::default()
         };
         // A pipeline with the geometry stage has a name of its own on
@@ -936,18 +1198,20 @@ impl HostPipeline {
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
-            }
-            super::blobs::pipeline(
-                name,
-                "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
-            )
+            shadow_pipeline(name, depth_bias.is_some(), || {
+                if depth_bounds {
+                    return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                }
+                super::blobs::pipeline(
+                    name,
+                    "graphics",
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    },
+                )
+            })
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
@@ -965,7 +1229,7 @@ impl HostPipeline {
             rect_gs = None;
             made = make(&desc, &name(None));
         }
-        let pso = match made {
+        let (pso, shared) = match made {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
@@ -986,6 +1250,8 @@ impl HostPipeline {
             "host pipeline: graphics state"
         );
         Some(HostPipeline {
+            depth_bias,
+            _shared_shadow: shared,
             compute: false,
             mesh: false,
             pso,
@@ -999,6 +1265,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            particles: particle_blend(&g.blend),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1127,6 +1394,7 @@ fn graphics_depth_bounds_pipeline(
         targets: Sub<D3D12_RT_FORMAT_ARRAY>,
         dsv: Sub<DXGI_FORMAT>,
         samples: Sub<DXGI_SAMPLE_DESC>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
     }
     #[repr(C)]
     struct StreamGs {
@@ -1151,6 +1419,7 @@ fn graphics_depth_bounds_pipeline(
         targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
         dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+        flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, d.Flags),
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
@@ -1177,6 +1446,8 @@ fn mesh_pipeline(
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    raster: D3D12_RASTERIZER_DESC,
+    flags: D3D12_PIPELINE_STATE_FLAGS,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
@@ -1195,6 +1466,7 @@ fn mesh_pipeline(
         dsv: Sub<DXGI_FORMAT>,
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
     }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
@@ -1203,7 +1475,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1212,6 +1484,7 @@ fn mesh_pipeline(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
+            flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, flags),
         };
         stream_pipeline(device, &mut stream, name, "mesh")
     };
@@ -1222,7 +1495,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -1231,6 +1504,7 @@ fn mesh_pipeline(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
+            flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, flags),
         };
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
@@ -1291,5 +1565,47 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    #[test]
+    fn refusals_are_read_by_hash_with_their_retry() {
+        let listed = super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all ");
+        assert_eq!(
+            listed,
+            [
+                ("eae3498e6553afa8".to_owned(), false),
+                ("67353810417f6c19".to_owned(), true),
+                ("4e9b58cc637d9272".to_owned(), true),
+            ]
+        );
+        assert!(super::refusals("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_over_the_screen_is_told_from_geometry() {
+        let mut g = GraphicsState { topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default() };
+        g.targets.NumRenderTargets = 1;
+        assert!(g.screen_pass());
+        // Depth bound but not tested: still over the screen (the default tests it).
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.screen_pass());
+        g.depth.DepthEnable = false.into();
+        assert!(g.screen_pass());
+        g.depth.StencilEnable = true.into();
+        assert!(!g.screen_pass(), "stencil tested: geometry");
+        g.depth.StencilEnable = false.into();
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        assert!(!g.screen_pass(), "vertex input: geometry");
+        g.inputs.clear();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.screen_pass(), "no target: a depth-only pass");
     }
 }

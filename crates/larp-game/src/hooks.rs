@@ -344,57 +344,30 @@ pub struct Capacities {
     pub backbuffer_budget: [(usize, u8, u32); 2],
 }
 
-/// The title's range allocator with 16-bit node indices (its node array
-/// `[+0x908F020]`, 20-byte nodes on two doubly linked lists between a head
-/// and a tail sentinel; each slot's 48-byte record at `[+0x908EFF0]` names
-/// a node for each of its two ranges), and the race that breaks its lists.
-///
-/// `slot_ensure(owner, size, slot)` reads a slot's two range sizes with no
-/// lock held, then frees and allocates each range through functions that
-/// each take the allocator's lock for themselves. The allocation zeroes the
-/// slot's size and writes its node in place without freeing it. Two worker
-/// threads that ensure the same slot at once both find it too small and
-/// both allocate its node, which links a live node twice; the lists then
-/// hold a cycle (a worker walks it forever in the allocation's search, the
-/// frame never begins and the title's watchdog writes to 0 at +0x2215C35)
-/// or a -1 link (a write far off the array). Holding the lock across the
-/// whole of `slot_ensure`, and so across `+0xBC0750` it ends in, keeps the
-/// lists whole: the lock is recursive, and nothing `slot_ensure` reaches
-/// takes another lock or waits. A second worker can still resize a slot
-/// right after the first, as the title's own order allows.
-///
-/// Found and fixed in victory (lobomfz/VIctory-xmem issues 57 and 142,
-/// pull request 466); the offsets are this build's. Ported from larp-dilih
-/// 1.2 (RicerBoy/DropItLikeItsHot 48e671e, after Bad3r/larp ce57e0e9b and
-/// 21809aacd).
+/// The title's 16-bit range allocator, whose two defects are issue #395's: the slot ensure
+/// reads a slot's two sizes outside the allocator's lock and only then runs helpers that each
+/// lock around themselves, so two workers can both pass the size test on one slot and
+/// overwrite a live node (the lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the node's 20 bytes
+/// into a write far outside the array. Both fixes are VIctory PR #466's (by vMohammad24,
+/// GPL-3.0-or-later): the same sites and mechanism, the detour built by `larp_loader::detour`
+/// (`apps/larp` `hooks.rs` `range_allocator`).
 #[derive(Debug, Clone, Copy)]
 pub struct RangeAllocator {
-    /// `slot_ensure(owner, size, slot) -> u64` (`0x140BC0380`), whose only
-    /// caller is `+0x82CD41`. Its entry: four pushes and the frame's
-    /// allocation.
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`): reads slot A's and slot B's
+    /// sizes, then frees and allocates on whichever is short, and ends in a tail call that reads
+    /// the slot again. Wrapped whole so it is one step under the allocator's lock.
     pub slot_ensure: Function,
-    /// Offsets in the image of the allocator's lock token
-    /// (`0x1476B8E70`), and of `sys_cs_enter(token)` and
-    /// `sys_cs_leave(token)`, the title's recursive lock, owned by the
-    /// thread id it caches at +0x1454 of the thread's TLS block (the same
-    /// functions as the pager's `lock_fn` and `unlock_fn`).
+    /// Offsets in the image of the allocator's recursive critical section: the lock object,
+    /// its lock entry (which counts its owner's re-entries) and its unlock entry. The helpers
+    /// the slot ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
     pub lock: usize,
-    pub lock_fn: usize,
-    pub unlock_fn: usize,
-    /// Offset in the image of the head sentinel's index (a u16;
-    /// `0x14908F030`): the node count less two, with the tail sentinel's
-    /// right after it (the count less one). No node lies above the tail.
-    pub head: usize,
-    /// In `is_free_node(index)` (`0x140AD52D0`), `cmp [head], cx; je` (`66
-    /// 39 0D disp32 74 0A`, the displacement aimed at `head`): an index is
-    /// free if it is not below the first free slot and is neither
-    /// sentinel, so 0xFFFF, the link of a node off the lists, counts as
-    /// free, and a free that meets one merges with node 0xFFFF, past the
-    /// array. `jbe` in place of `je` refuses every index from the head up.
-    /// Hardening for a list that is already broken, not a repair: such a
-    /// free then faults where it reads the 0xFFFF link, in place of
-    /// writing past the array and going on.
-    pub is_free_node_head: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two list heads are the
+    /// array's last two nodes (`capacity-2`, `capacity-1`), so "from the lower head up" is
+    /// exactly the out-of-range half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -998,6 +971,32 @@ pub struct ViewItems {
     pub lods: usize,
     pub list_entry: usize,
     pub record_count_at: usize,
+    /// The frame's instance map, which the finish job asks for the slot of
+    /// each listed object whose entity has an item, and asks without an end:
+    /// its probe goes on to the next group until it finds the key, so an
+    /// object the map does not hold keeps the job (and with it the frame)
+    /// turning for ever. Offset in the image of the map's u32 count of
+    /// groups (a power of two); its u32 count of entries follows, its
+    /// groups' address at `map + 8`. A group is `map_group` bytes: 16
+    /// control bytes (the hash's low 7 bits, 0x80 empty), then 16 slots of
+    /// 8 bytes whose u32 key comes first.
+    pub map: usize,
+    pub map_group: usize,
+    /// Where an entry holds the object whose key the job asks for (the
+    /// entity is at `entry_entity_at`).
+    pub entry_object_at: usize,
+    /// The object's key: its pool's index is the byte at `pool_at`; the
+    /// pools' descriptors are eight bytes apart from `pools` (offset in the
+    /// image), each with the pool's base at 0, its u32 stride at
+    /// `pool_stride_at` and the address of its u32 generations at
+    /// `pool_generations_at`. The key is the object's index in the pool (17
+    /// bits), the pool's index (5 bits) above it and the index's
+    /// generation shifted left by five in the top ten bits; an entry
+    /// without an object has key 0x1FFFF.
+    pub pool_at: usize,
+    pub pools: usize,
+    pub pool_stride_at: usize,
+    pub pool_generations_at: usize,
 }
 
 /// The frame heaps as the title's globals hold them (offsets in the image),
@@ -1142,11 +1141,80 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The audio mixer's lock leak, and the title's mode without an audio
+/// output (`apps/larp` `hooks.rs` `audio_mix_unlock`).
+///
+/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
+/// the stream manager's lock (`manager+0`, a recursive lock of the title's)
+/// and, when the manager has no output stream (`manager+0x52C` is 0),
+/// returns at once without giving it back. It is the engine's vtable
+/// +0x80 (`aud_engine_mix_q`, title+0x526_7350), which every engine update
+/// (`aud_engine_update_q`, title+0x6D_8DA0, run on a job worker) calls
+/// last; the output setup also calls it to prefill, once the streams
+/// exist. The manager has no stream when the title's setup of the default
+/// playback device failed (`aud_engine_init_devices_q`, title+0x43A_EA20:
+/// the endpoint enumeration, then `ISpatialAudioClient` and its render
+/// stream, all the host's own COM): the engine then runs in its mode
+/// without an output (`aud_engine_set_no_output_q(engine, on)`,
+/// title+0x5A6_5430, `engine+0x3CDF9`). Its first update leaves the lock
+/// held by the job worker, the audio thread (title+0x1E9_5040) waits for it
+/// forever on its next pass, nothing empties the effect command buffers the
+/// game thread fills each tick, and the title breaks in
+/// `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full, about 15 s in
+/// (frame 82). On the console the setup does not fail, so the path is not
+/// taken. The early return is pointed at the function's own unlocking
+/// exit, which ends the same way otherwise: the title then runs, without
+/// sound, and the layer says so when it enters that mode. Whether sound
+/// comes back is up to the title: its recovery thread (title+0x1DA_8740)
+/// sets the outputs up again on a device change and leaves the mode when
+/// the setup had failed at init; entered from the audio loop (no render
+/// endpoint), nothing seen leaves it until the title restarts. The mode is
+/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
+/// the hook too; none was found.
+///
+/// Seen on one PC on its first runs, with the default playback device's
+/// spatial sound never set; after it was set once (Windows Sonic for
+/// Headphones, then Off again) the setup succeeded every time. Which call
+/// failed is not known.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit (`mov rcx,
+    /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
+    /// holds the manager from before the lock on), with all its bytes. The
+    /// early return's epilogue is the same but for the unlock, so the frame
+    /// is as the exit expects it.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again; hooked to say
+    /// so, every register kept.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
     /// BLAKE3 of the original executable, hex.
     pub blake3: &'static str,
+    /// The dynamic weather and season fixes' sites (`larp_hle::weather_dynamic`).
+    pub weather: Option<Weather>,
+    /// The title's fence wait (`apps/larp` `hooks::fence_wait`).
+    pub fence_wait: Option<FenceWait>,
     pub pieces: Option<Pieces>,
     pub streamed: Option<StreamedChunks>,
     pub stream_pager: Option<StreamPager>,
@@ -1175,7 +1243,8 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
-    /// The range allocator's race (`RangeAllocator`).
+    /// The title's 16-bit range allocator: its slot ensure under the allocator's own lock and
+    /// its free-node check made to reject the -1 link (issue #395, VIctory PR #466).
     pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
@@ -1225,6 +1294,8 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1240,8 +1311,223 @@ pub struct Hooks {
     pub constant_alignments: &'static [usize],
 }
 
+/// Dynamic weather progression and seasonal schedule fixes (`larp_hle` `weather_dynamic.rs`, sov87/larp-weather-fix).
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    pub overtime_persist_patch: Load,
+    pub clear_weather_persist: Function,
+    pub reset_weather_overrides: Function,
+    pub find_weather_in_season: Function,
+    pub handoff_to_dynamic: Function,
+    pub eval_offset_hours: Function,
+    pub get_prev_day_pattern: Function,
+    pub update_dynamic: Function,
+    pub update_overtime: Function,
+    pub weather_clock_save: Function,
+    pub weather_clock_load: Function,
+    pub calls: WeatherCalls,
+    pub globals: WeatherGlobals,
+    pub story_stages: [(u32, u32, u32); 5],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    pub lock_mutex: usize,
+    pub unlock_mutex: usize,
+    pub condition_is_active: usize,
+    pub get_ms_per_game_min: usize,
+    pub eval_dynamic_at_date: usize,
+    pub set_weather_cycle_season: usize,
+    pub clear_forced_weather: usize,
+    pub start_overtime_weather: usize,
+    pub find_segment_end_time: usize,
+    pub find_segment_start_time: usize,
+    pub get_time_scale_for_tod: usize,
+    pub frac_day_to_hms: usize,
+    pub diff_seconds: usize,
+    pub add_seconds: usize,
+    pub add_days: usize,
+    pub epoch_seconds: usize,
+    pub days_since_year: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherGlobals {
+    pub story_cond_slots: usize,
+    pub story_cond_table_ptr: usize,
+    pub script_mutex: usize,
+    pub atmos_preset_mgr_ptr: usize,
+    pub on_mission_flag: usize,
+    pub clock_paused_flag: usize,
+    pub clock: usize,
+    pub frame_dt: usize,
+    pub clock_time_scale: usize,
+    pub day_offset: usize,
+    pub time_offset: usize,
+    pub over_type_idx: usize,
+    pub over_dur_ms: usize,
+    pub over_rem_ms: usize,
+    pub release_dur: usize,
+    pub persist_after_over: usize,
+    pub release_pending: usize,
+    pub hold_until_epoch_sec: usize,
+    pub force_type_idx: usize,
+    pub freeze_weather: usize,
+    pub script_trans_prev: usize,
+    pub script_trans_next: usize,
+    pub override_type_idx: usize,
+    pub transition_frac: usize,
+    pub day_patterns_ptr: usize,
+    pub day_patterns_count: usize,
+    pub weather_sets_ptr: usize,
+    pub weather_set_count: usize,
+    pub active_cycle_idx: usize,
+    pub active_season_idx: usize,
+}
+
+/// The title's fence wait and its default comparison helper (larpcity/larp #4477).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    weather: Some(Weather {
+        // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
+        overtime_persist_patch: Load {
+            rva: 0x3E9_5141,
+            old: &[0x41, 0xB0, 0x01],
+            new: &[0x41, 0x88, 0xD8],
+        },
+        // mov ecx, [rip + 0x06C8DCB6] (m_forceTypeIndex).
+        clear_weather_persist: Function {
+            rva: 0x3EB_8510,
+            entry: &[0x8B, 0x0D, 0xB6, 0xDC, 0xC8, 0x06],
+            rip_relative: &[2],
+        },
+        // push rsi; sub rsp, 20h.
+        reset_weather_overrides: Function {
+            rva: 0x3E8_FC40,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // push r15, r14, r13.
+        find_weather_in_season: Function {
+            rva: 0x237_0A60,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        handoff_to_dynamic: Function {
+            rva: 0x237_0C10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov r8, rdx.
+        eval_offset_hours: Function {
+            rva: 0x237_0E40,
+            entry: &[0x48, 0x83, 0xEC, 0x38, 0x49, 0x89, 0xD0],
+            rip_relative: &[],
+        },
+        // mov edx, [rcx]; mov rax, [rip + 0x087D562F] (m_weatherSetsPtr).
+        get_prev_day_pattern: Function {
+            rva: 0x237_0F00,
+            entry: &[0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08],
+            rip_relative: &[5],
+        },
+        // push rsi; sub rsp, 50h.
+        update_dynamic: Function {
+            rva: 0x237_0F50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x50],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx.
+        update_overtime: Function {
+            rva: 0x237_1B40,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        // push rsi, rdi; sub rsp, 28h.
+        weather_clock_save: Function {
+            rva: 0x288_0CB0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 20h.
+        weather_clock_load: Function {
+            rva: 0x288_0D50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        calls: WeatherCalls {
+            lock_mutex: 0x000_4B40,
+            unlock_mutex: 0x4D9_DAB0,
+            condition_is_active: 0x00F_CE80,
+            get_ms_per_game_min: 0x036_39B0,
+            eval_dynamic_at_date: 0x158_12E0,
+            set_weather_cycle_season: 0x237_0890,
+            clear_forced_weather: 0x237_0E70,
+            start_overtime_weather: 0x237_0EB0,
+            find_segment_end_time: 0x237_1ED0,
+            find_segment_start_time: 0x237_1F30,
+            get_time_scale_for_tod: 0x434_5340,
+            frac_day_to_hms: 0x4EB_B950,
+            diff_seconds: 0x51A_CF50,
+            add_seconds: 0x51A_CFB0,
+            add_days: 0x51A_D0A0,
+            epoch_seconds: 0x535_1DC0,
+            days_since_year: 0x535_1DF0,
+        },
+        globals: WeatherGlobals {
+            story_cond_slots: 0x9DF_7A28,
+            story_cond_table_ptr: 0x9DF_7A30,
+            script_mutex: 0xAAD_44E0,
+            atmos_preset_mgr_ptr: 0x856_E340,
+            on_mission_flag: 0x9E4_0E38,
+            clock_paused_flag: 0x7F0_28B3,
+            clock: 0xAB5_CDC0,
+            frame_dt: 0xABB_EF4C,
+            clock_time_scale: 0xAB4_9E78,
+            day_offset: 0xAB4_6140,
+            time_offset: 0xAB4_6144,
+            over_type_idx: 0xAB4_61B0,
+            over_dur_ms: 0xAB4_61B4,
+            over_rem_ms: 0xAB4_61B8,
+            release_dur: 0xAB4_61C0,
+            persist_after_over: 0xAB4_61C5,
+            release_pending: 0xAB4_61C6,
+            hold_until_epoch_sec: 0xAB4_61C8,
+            force_type_idx: 0xAB4_61CC,
+            freeze_weather: 0xAB4_61D0,
+            script_trans_prev: 0xAB4_61E8,
+            script_trans_next: 0xAB4_61EC,
+            override_type_idx: 0xAB4_6418,
+            transition_frac: 0xAB4_651C,
+            day_patterns_ptr: 0xAB4_6528,
+            day_patterns_count: 0xAB4_6530,
+            weather_sets_ptr: 0xAB4_6538,
+            weather_set_count: 0xAB4_6540,
+            active_cycle_idx: 0xAB4_6548,
+            active_season_idx: 0xAB4_654C,
+        },
+        story_stages: [
+            (0x9817_5B29, 3, 0),
+            (0x47B0_3A5C, 2, 0),
+            (0x35C1_167E, 1, 1),
+            (0x63F7_F2EB, 1, 0),
+            (0x0161_2DBB, 0, 1),
+        ],
+    }),
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1589,14 +1875,22 @@ const HOOKS: &[Hooks] = &[Hooks {
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
     range_allocator: Some(RangeAllocator {
-        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
-        slot_ensure: Function { rva: 0xBC_0380, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
-        lock: 0x76B_8E70,
-        lock_fn: 0x4B40,
-        unlock_fn: 0x4D9_DAB0,
-        head: 0x908_F030,
-        is_free_node_head: 0xAD_52DB,
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
     }),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
@@ -1833,6 +2127,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             lods: 4,
             list_entry: 4,
             record_count_at: 32,
+            map: 0x876_FC48,
+            map_group: 0x90,
+            entry_object_at: 0,
+            pool_at: 0x30,
+            pools: 0xABB_E7C0,
+            pool_stride_at: 8,
+            pool_generations_at: 0x28,
         },
         frame_heaps: FrameHeapGlobals {
             base: 0x77A_E310,
@@ -1912,9 +2213,76 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    first_person: Some(FirstPerson {
+        // push r15, r14, rsi, rdi, rbx.
+        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        view_state: 0x507_3C20,
+        view_mode_at: 0x98,
+    }),
 }];
+
+/// The title's first-person view, which no control of its reaches
+/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
+/// car (2026-12-04, under another layer, from the same hook). What did not
+/// work there: asking for the camera's hash at the camera switch
+/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
+/// +0xBEE) leaves the camera at the hips; the class
+/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// The camera selector, on the title's camera thread: it picks the
+    /// first-person camera (metadata hash 0xE7F48565, the one the phone
+    /// uses in a car) when the title's own test (title+0xB79480) finds the
+    /// view mode 2. Its arguments are not known: the hook keeps every
+    /// register.
+    pub select: Function,
+    /// Offset in the image of the accessor (no arguments) of the object
+    /// that holds the view mode, a u32 at `view_mode_at` in it.
+    pub view_state: usize,
+    pub view_mode_at: usize,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early return's `je` is retargeted from the plain epilogue to the
+    /// unlocking exit, and nothing else about the instruction changes.
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else { continue };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
 }

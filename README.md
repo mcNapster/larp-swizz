@@ -1,61 +1,194 @@
-# larp-swizz
+# Larp Swizz
 
-A personal build of [larp](https://github.com/larpcity/larp) (the Xbox Series compatibility layer), tuned for an NVIDIA PC running game build 1.0.2.1 (`b99f876b`). It adds fixes for crashes, stutter and memory, plus mouse and keyboard driving.
+**Version 1.1** (2026-12-11). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
+bottom). `SWIZZ.md` lists the 1.0 changes, `docs/SWITCHES.md` the `LARP_*` switches.
 
-`larp-changes.patch` lists every change compared with the larp source this started from.
+A compatibility layer that runs an Xbox Series title natively on Windows from files the user
+supplies.
 
-## Download and play
+**This repository contains no game files, code or assets.** You need your own copy of the game.
+It is not affiliated with or endorsed by the game's developer or publisher.
 
-Grab **larp-build.zip** from the [Releases](../../releases) page, extract it anywhere and double-click **`play.cmd`**. The first time it looks for the game itself, or asks you for the game folder (the one with `game_scarlett_master.exe`), and remembers it. `play.ps1` is the same launcher written in PowerShell. `README.txt` inside the zip has the details.
+## Install and play
 
-The launchers, the settings and the key bindings that ship in the zip are also in [`dist/`](dist).
+1. Download the package from the [latest release](../../releases/latest) and extract it anywhere
+   (not inside the game's folder).
+2. Start `larpswizz.exe`. On the **Play** page, point it at the game's `game_scarlett_master.exe`
+   once, pick a resolution and Window or Fullscreen (borderless).
+3. Recommended: on the **Swizz** page, turn on Windows Developer Mode (one admin prompt). It lets the
+   build stop the graphics driver's background shader recompiling, which costs frames while you drive.
+4. Press **START**. The first start prepares shaders and pipelines (several minutes); later starts
+   only prepare what changed.
+5. In game: F10 opens the settings menu, F9 the performance panel, F5 the Kerosene menu.
 
-It's recommended to turn on Developer Mode in Windows 11 first (**Settings → System → For developers → Developer Mode**). That lets larp switch off the driver's background shader recompiling, which otherwise causes CPU heat and stutter.
+Saves and settings stay in the extracted folder (`data\`). To update, extract a new release over the
+old folder (or into a new one and move `data\` and `cache\` over).
 
-## What's changed
+Requirements: Windows 10/11 x64 and an NVIDIA RTX card with a current driver (tested on an RTX 4090).
+AMD cards get FSR 4 / FSR 3.1 upscaling and FSR frame generation automatically; not tested here.
 
-### Stutter and performance
-- **Pipeline list:** pipelines that were drawn before are kept between runs (`drawn-pipelines.txt`), so they aren't rebuilt mid-game. The fix from upstream #1313 is also included, so a file cut short by an interrupted write is handled cleanly.
-- **Background recompiling:** the D3D12 driver's background shader recompiling is off (`LARP_D3D12_BACKGROUND`; needs Developer Mode).
-- **Decompression threads:** DirectStorage CPU decompression uses 8 workers at below-normal priority (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_PRIORITY`). Fast driving is much smoother.
-- **Texture reads:** read-backs go through their own high-priority direct queue, so they don't stall the frame.
-- **Texture upgrades:** at most 2 a frame (in `settings.ini`), which removed the helicopter spikes.
-- **From upstream larp v1.2.3:** faster GPU object cleanup (#1765), and the shader cache converts a shader once when several threads ask for it at the same time (#687).
+## The launcher
 
-### Crashes and memory
-- **Placed-view leak:** placed views that differed only in padding each got a new descriptor, so memory grew. Fixed, after DropItLikeItsHot.
-- **Device-removed fixes from DropItLikeItsHot v1.2.2:**
-  - the game's range allocator race (hooked at runtime);
-  - indirect draws with garbage counts;
-  - queued uploads of freed pieces are cancelled.
-- **Async game calls:** a use-after-free when the game cancels async calls (upstream #1742).
-- **Descriptor slots:** a race on reused slots (#1735), and stale caches left over after a descriptor heap is freed (#1836).
-- **Save migration:** no longer deletes folders it doesn't recognise.
+The old launcher is gone: `larpswizz.exe` is now Larp Swizz's own launcher (black and green, five
+pages). Its settings are in `LarpSwizz.ini` beside it.
 
-### Mouse and keyboard
-- The layout follows GTA V on PC (`larp-bindings.ini`, through `LARP_MNK_BINDINGS`), with 1:1 mouse aim.
-- **Keyboard driving** (`KeyboardDriving = 1`) works in the driver's seat:
-  - W / S are gas / brake.
-  - Shift is nitrous (or the horn without it).
-  - The mouse aims and left click fires.
-  - What the mouse buttons do at the wheel can be changed with `DriveLeftMouse` / `DriveRightMouse`.
+- **Play:** the game's exe, resolution (your screen's size first), Window or Fullscreen (borderless),
+  Xbox Series X or S, DLSS preset (M, L, K, J), and which sharpener DLSS uses (NIS or CAS).
+- **Graphics:** every option of the game's `settings.ini`, with what each one does. Upscaler, render
+  scale (Upscaler mode: DLAA, 0.9 down to Ultra Performance), sharpening, frame generation and so on.
+- **Swizz:** Windows Developer Mode, Kerosene on or off, bind-fast, the hitch logger, the weather fix,
+  the sharp window (see below), the particle mask for DLSS and FSR, shader preparation, owned add-ons.
+- **Tools:** prepare shaders now, open the logs, zip the logs for a bug report (your Windows user name
+  taken out), desktop shortcut, and a box for extra `LARP_*` test switches.
+- **About:** version and credits.
 
-  The game's memory is read to tell where the player sits; this is ported from upstream larp's `vehicle.rs`.
+The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
 
-### Ultrawide (21:9 / 32:9)
-- Set `LARP_RESOLUTION=3440x1440` (or `2560x1080`, `5120x1440`); in `play.cmd`, remove the `rem ` in front of that line.
-- The 3D scene is drawn at the window's aspect: the game's display mode and its cameras' aspect are patched, and the 16:9 vertical field of view is kept, so the sides get wider. `LARP_ULTRAWIDE_FOV` scales it (0.5 to 2).
-- The interface stays 16:9 in the middle, and menu mouse clicks are mapped to it.
-- The game patches are found by signature. This part is ported from Max200012's [cnf-ultrawide](https://github.com/Max200012/cnf-ultrawide) (GPL-3.0).
+## What's new in 1.1
 
-## Build
+**Smoother play**
+- A freeze in windowed mode is fixed. During play the mouse could catch the edge of the window and
+  resize it, and Windows then spent a second or more redrawing the window frame while the game
+  waited. The game window no longer has a resize border (`LARP_WINDOW_RESIZE=1` brings it back).
+- Freeze catcher: when no frame comes for 0.5 s, every thread's position goes to `play.log`, so a
+  freeze says what it waited on (`LARP_FREEZE_STACKS_MS`, 0 off). A window log records window size,
+  focus and display changes, and any window message that took 100 ms or more (`LARP_WINDOW_LOG=0` off).
+- The game's fence wait sleeps until the card is done instead of spinning a CPU core (larp #4477,
+  `LARP_OPT_FENCE_WAIT=0` off).
+- DirectStorage decompression through libdeflate (`LARP_LIBDEFLATE=0` off), and texture readers on
+  several threads (larp #4258).
 
-```
+**Picture**
+- Sharper textures under DLSS and FSR: the game's upscaler texture bias now reaches the card, where
+  before textures were sampled one or two levels blurrier than the game asks (from larp-frontier).
+- Smooth texture filtering kept where some sampler slots had been turned into blocky ones.
+- Skodar frame generation gets the game's real camera: no more smearing under car bumpers.
+- Particle mask (Swizz page, test): the game gives the upscaler no mask for smoke, fire and spray, so
+  they were blended with old frames into blobs. Larp Swizz now makes one, for DLSS and FSR. "Show the
+  particle mask" tints what it covers magenta, to check it.
+- Ray Reconstruction: reflections by view angle (Swizz page, test).
+- DLSS presets M and L (DLSS 4.5).
+- Sharp window (Swizz page, test, `LARP_DPI_AWARE=1`). At a Windows display scale above 100 %,
+  Windows stretches the game's window like a picture: softer, and never shown straight to the
+  screen. With this on, the window uses the screen's real pixels. It then looks smaller, so pick a
+  bigger resolution to match.
+- 5120x2160 and other screen sizes in the launcher; fullscreen (borderless) from the start.
+
+**Sound**
+- Crackle in another voice fixed: a decoder's carry-over audio (up to 1,034 bytes) was written into a
+  256 or 512-byte buffer and over the next voice's audio. Now 16 bytes go there (from harp).
+- No click where two pieces of loud audio meet: the carried audio is kept at full precision, no longer
+  clipped to 16 bits (larp #4912).
+
+**World**
+- Weather fix, on by default (Swizz page): weather a mission or script left stuck is released, missing
+  seasonal weather types are mapped, and the season follows the story. By sov87, as GimzzyLarp ships
+  it. Game build 1.0.2.1 only; nothing is changed if the game's code differs.
+
+**Saves and stability**
+- A save cut short by a crash is no longer loaded half-made: the last complete one is (larp #5264).
+  Moving saves from the old layout is now all or nothing, so no file is lost.
+- Crash fixes from upstream larp:
+  - retired graphics descriptors made null (#5145);
+  - the DirectStorage store drops its queue when it cannot open (#3292);
+  - a bad scalar register in a shader refused (#4293);
+  - remembered "page readable" answers expire (#4362);
+  - a 4 GiB alias pool, for 4K and wider screens at ultra (#4585).
+- Shader translator fixes: reciprocal rounding (#3251), signed overflow flag on scalar add and
+  subtract, half-float conversion rewritten (checked on all 2^32 inputs), cube map LOD clamp (#3832).
+- Video memory budget fix (PR 727) and a 9.5 GiB shared-memory threshold.
+
+## Fire, smoke and frame rate
+
+Heavy fire and smoke is the hardest thing for this build. Measured on an RTX 4090: the card's time per
+frame went from about 30 ms to about 38 ms under heavy fire, and smoke could break up into blobs and
+stutter. Two things help:
+
+1. **Particle mask** (launcher, Swizz page). It keeps smoke, fire and water spray from blending into
+   blobs with DLSS or FSR.
+2. **Kerosene's fire settings** (F5 > World). They keep the amount of fire in check:
+   - **Fire Limit** (Off, 5, 10, 20, 40 fires): no more than that many fires within 100 m of you. Past
+     the limit the farthest are put out first (checked twice a second). 20 is a good middle.
+   - **Fire Time Limit** (0 to 30 s, 0 = off): how long fire and explosions may last, smoke and debris
+     included. The ground around you (80 m) is watched in 20 m squares. A square's fire goes out that
+     long after it first burned, its smoke fades as a fire burning out does, and what is left is
+     cleared 5 s later. 10 to 15 s keeps fights looking right and the frame rate steady.
+   - **No Car Fires** (on or off): cars around you (100 m) and yours don't catch fire, so no burning
+     engines or petrol tanks. Those were the biggest source of fire and smoke in testing. Explosions
+     still happen. Off: they can burn again.
+   - Weapons > **Impact Effect** (Incendiary, Explosive) starts fires on purpose, for testing.
+
+   Each of these writes a line to `mods\ViceHook.log` when it acts.
+
+The fire settings are a change to Kerosene (MIT, by ACDevkit). The patch is in
+`mods/kerosene/kerosene-swizz.patch`.
+
+## My settings (swizz)
+
+RTX 4090, Ryzen 7 9800X3D, 5120x2160 screen at 125 % scaling. These are what I play with now. They're
+a starting point for a strong PC, not a rule.
+
+**Launcher**
+- Play: 3440x1440, Fullscreen (borderless), Series X, DLSS preset M, sharpener NIS.
+- Swizz: Developer Mode on, Kerosene on, bind-fast on, hitch logger on, weather fix on, particle mask
+  on (show off), shader preparation on.
+
+**Graphics (settings.ini)**
+- Frame rate 60, upscaler `dlss-rr`, upscaler mode balanced, sharpening 1, manual mip bias -0.5.
+- Frame generation 3x with `skodar`, `dlss_mfg_unlock = on`, Reflex boost.
+- Texture detail full, textures, lighting, volumetrics, particles, tessellation, subsurface scattering,
+  decals, POM, hair, fur, timecycle and every max-texture option at ultra.
+- Shadows (directional, local, soft, grass), global illumination, reflections, mirrors and water at
+  high.
+- Ray-traced local shadows low, ray-traced LOD light shadows off, ray-traced dynamic shadows off.
+- Exposure +0.5, motion blur on (limit 4), VRS off, map MSAA on.
+
+## Known issues
+
+- Heavy fire and smoke still costs a lot of frame rate (see above).
+- In windowed mode at a Windows display scale above 100 % the picture is stretched by Windows unless
+  the sharp window option is on.
+- `ISSUES.md` lists older reports from the builds this one is based on.
+
+## Building
+
+Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a C++17 compiler, and `dxc`.
+
+The replacement shaders' sources are not in this tree (`docs/asset-policy.md`): the build compiles the
+ones in the `replace` folder of `LARP_SHADERS_DIR` (`.cargo/config.toml`), and what is already compiled
+in `target\shader-replace` stays.
+
+```powershell
 cargo build --release -p larp
+.\scripts\build-launcher.ps1      # target\launcher\larpswizz.exe (swizz-launcher\)
+target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
 
-Put the Agility SDK files (`D3D12\`), `nvngx_dlss.dll` and `streamline\` next to `larp.exe`. The release zip already has them.
+`scripts\package-testers.ps1` makes the release package.
 
-## Credits and license
+## License
 
-All credit goes to the larp authors, the larpcity/larp contributors and RicerBoy's DropItLikeItsHot and Max200012's cnf-ultrawide, whose work is ported here. Licensed under GPL-3.0-or-later, the same as larp (see `LICENSE`). The NVIDIA DLSS and Streamline files in the release are NVIDIA's.
+GPL-3.0-or-later. See [LICENSE](LICENSE). Third-party code keeps its own license (listed in
+`CREDITS.md`).
+
+## Credits
+
+Larp Swizz stands on the work of many people. `CREDITS.md` names every change, where it came from and
+who wrote it. In short:
+
+- **larp** by **CNF**, the base of this build, itself based on **VIctory** by **Marvisak** and its
+  contributors.
+- The larp community: **gamingwithhomie/larp** and **LarpCity**'s contributors, whose fixes are named
+  by issue number above.
+- **DropItLikeItsHot / RicerBoy** (larp-dilih and the DILIH launcher the earlier launcher came from),
+  **MackarelGhost** (cnf-extras), **Bellic**, **affluentlizard**, **Nerr**, **Darner** by **TrustNo1**
+  (mouse and keyboard), **SHADDER** by **shadder6**, **Gimzzy**, **AvixWinner** (larp-winner),
+  **Yahiake**, **Skodar** (Skodar frame generation), **DelusionalWizard** (DelusionFix), **hunch**
+  (harp), **cuddlyblanket** and **mythical** (larp-frontier), the **GhostX** authors,
+  **LovelyCrybaby** (thanos-larp), the larp-dan authors, and **sov87** (the weather fix).
+- **ACDevkit** and the Kerosene contributors for **Kerosene** (MIT), with ViceHook.
+- **[XCL](https://github.com/ivall/xcl)** by ivall (a reference only; nothing copied).
+- Third-party libraries: AMD D3D12 Memory Allocator and FidelityFX CAS, NVIDIA Image Scaling (MIT),
+  libdeflate (Eric Biggers, MIT), and NVIDIA DLSS / Streamline and AMD FidelityFX runtimes, which the
+  package ships as their vendors allow.

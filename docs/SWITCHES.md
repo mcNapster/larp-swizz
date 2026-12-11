@@ -1,0 +1,242 @@
+# Larp Swizz: switches and technical notes
+
+Moved here from the README (2026-12-11). These are the `LARP_*` switches and how parts of the layer work. The
+README has install, play, what's new and credits.
+
+## Keyboard and mouse without bindings.ini
+
+From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
+(`LARP_MNK_BINDINGS`; the launcher sets it to the package's `bindings.ini`), `LARP_CONTROLS=auto` (the
+default) lets the keyboard press the pad until a pad presses something, and a
+click in the window captures the mouse: Raw Input look on the right stick,
+left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
+D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
+`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
+`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
+sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
+crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
+move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
+Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
+`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
+`LARP_WHEEL_SCROLL_INVERT`).
+
+## No vignette
+
+Off by default. `LARP_NO_VIGNETTE=1` (the launcher sets it) leaves out the
+title's vignette, the darkening toward the screen's edges: in the twelve builds of its
+final composite pixel program (`PS_Composite` and its variants) the test of the
+vignette's strength is made to skip the tint, the path the title takes with a strength
+of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
+changes. Only those programs are translated anew; with the switch off no translation or
+cache key changes.
+
+## Sharpening and picture options
+
+All off by default; with them off the picture is as before.
+
+- `LARP_SHARPEN_MODE=nis|cas` (launcher: Play > DLSS sharpener): which pass sharpens DLSS's picture
+  at the `LARP_SHARPENING` strength. `nis` (default) is NVIDIA Image Scaling's sharpen-only
+  pass; `cas` is AMD FidelityFX CAS's (`crates/larp-gpu/src/cas/`, MIT). Under FFX_HDR CAS
+  sharpens a tone mapped proxy of each channel, `x / (1 + x)`, and undoes it after
+  (`crates/larp-gpu/src/sharpen.rs`). FSR keeps its own RCAS.
+- `LARP_LUMASHARPEN=<0..3>` (launcher: Tools > Extra settings), `LARP_LUMASHARPEN_CLAMP=<limit>`
+  (default 0.035): an unsharp mask on luma (3x3 binomial blur), the change clamped to the
+  limit and added to each channel alike.
+- `LARP_VIBRANCE=<-1..1>` (launcher: Tools > Extra settings), `LARP_VIBRANCE_BALANCE=r,g,b` (default
+  1,1,1): saturation raised more in dull colours than in vivid ones, the luma kept; greys
+  stay grey; below 0 it takes colour away.
+
+Luma sharpen and vibrance run in one pass of ours right after the title's final composite
+(`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
+mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
+
+## DLSS Ray Reconstruction
+
+Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10
+menu, or the launcher) makes DLSS Ray Reconstruction do the upscaling in
+place of DLSS Super Resolution, through the driver's NGX like DLSS itself.
+It needs `nvngx_dlssd.dll` in the DLSS model folder (`LARP_DLSS_PATH`; the
+launcher's `dlss` folder) and the title's camera hook. Its guides come from
+the title's G-buffer (diffuse albedo, normals with roughness, specular
+albedo), decoded by a small compute pass of ours. Where they or the camera
+are missing (menus, loading, the first frames) DLSS Super Resolution stands
+in; the F10 menu's upscaler line says why. `LARP_DLSS_RR_PRESET`: `default`
+(the default), `d`, `e` or `f`.
+
+Ray reconstruction is given what the title hands its upscaler: the lit scene
+after the title's own denoisers. Leaving those out is a separate opt-in, by
+the shader hashes `LARP_SKIP_PIPELINES` takes (comma-separated; each skips
+always, not only under ray reconstruction, and a skipped pass leaves its
+output as it was, so a group may freeze or smear its effect):
+
+| Group | Pass | Hash |
+|---|---|---|
+| reflections | `CS_SpatialFilterAlpha` | `0b922bb75dab88ed` |
+| reflections | `CS_VarianceFilterAlpha` | `5964b734c70b91eb` |
+| reflections | `CS_TemporalResolve2_Opaque` | `71883e40620a567a` |
+| reflections | `CS_TemporalResolve1_Alpha` | `34992f2b65a789a5` |
+| reflections | `CS_TemporalResolve2_Water` | `9a33a94e28209a2f` |
+| shadows | `CS_DenoiseShadowMaskLDSPacked` | `0ea6fac38d096770` |
+| diffuse | `CS_Primary_SpatialFilter` | `27eda70a9b51b1b7` |
+| diffuse | `CS_IrradianceCache_SpatialFilter` | `24da8a76ee9d2bda` |
+| diffuse | `CS_ScreenProbes_TemporalResolve` | `34fb51b8a0312e82` |
+| diffuse | `CS_ScreenProbes_RadianceSpatialFilter` | `8cb27ccf2d50c606` |
+| diffuse | `CS_ScreenProbes_ResponsivenessSpatialFilter` | `51b2cf55e244b3f5` |
+| history | `CS_Disocclusion` | `488b12f581b37bfc` |
+| history | `CS_UpdateHistory` | `6fad2980c2774c90` |
+
+The hashes are DropItLikeItsHot's (its `rrdenoise` list), seen on its runs.
+
+## Audio at low frame rates
+
+The XMA decoder keeps the title's audio rings full when every core is busy
+(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported).
+On by default; each switch's `0` turns it off:
+`LARP_AUDIO_PRIORITY` (the decoding thread runs time critical in the
+"Pro Audio" class), `LARP_AUDIO_BUFFER_MS` (60: PCM decoded ahead of each
+ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
+(50: a stream whose input ran dry waits this long for a refill before it
+restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
+out plays on when the title refills it). The log's "audio switches" line
+says what is in effect.
+
+## Textures and culling (DILIH ports)
+
+Two of DropItLikeItsHot's picture fixes, for black textures and objects
+flickering in and out. On by default; each switch's `0` turns it off:
+`LARP_FILLED_LEVELS` (a placed texture whose read found pages of its finer
+levels not there, which read as zeros and show black, is shown from the
+first level whose bytes were all there; its slots are made again when that
+level changes, and its memory is looked at every 8 frames and read again
+once more levels are there) and `LARP_CULL_FIRST` (the title's culling chain
+on the card, its depth pyramid, count resets and culls, known by program
+name, always waits for its pipelines, also where the title's watchdog is not
+fed, and `LARP_SKIP_PIPELINES` never skips it: a cull dropped leaves the
+indirect draws with another frame's counts). The log says each switch's
+state; "a read found levels without bytes" lines (at powers of two) count
+what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
+quad sample mask variants (the title's method 0x470), with no switch.
+
+## Ray-tracing build flags
+
+Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
+acceleration structures with `PREFER_FAST_TRACE` in place of the title's
+`PREFER_FAST_BUILD`; `ALLOW_UPDATE`, `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
+stay as the title asked, and the prebuild sizes the title is told take the same flags.
+
+| `LARP_RT_FAST_TRACE` | Builds that get `PREFER_FAST_TRACE` |
+|---|---|
+| `0` (default) | none: the title's flags |
+| `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
+| `2` | every build, updates included |
+
+The mode is logged once; the RT report line of a diagnostics build
+(`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
+counts the builds it changed a frame.
+
+## Profiling (DILIH port)
+
+`LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
+of the process for `LARP_CPU_SAMPLE_SECONDS` (60) from second
+`LARP_CPU_SAMPLE_FROM` (120) on, and writes `cpu-sample\cpu-sample-<time>.txt`
+in `LARP_CACHE_DIR` (or `LARP_CPU_SAMPLE_OUT=<file>`); the log's
+"LARP_CPU_SAMPLE: written to" line names it. `cargo xtask cpu-report <file or
+run folder>` makes it a report: functions of every thread together, then by
+thread group (larp's threads by name, the title's by where they began), and
+the time by larp subsystem (`larp_gpu::host` and so on). larp's functions
+are named from its `.pdb` (`--exe` for a copy of the build); the title's code
+is listed by image and offset only, and nothing of it is read. The doc of
+`crates/larp-gpu/src/cpusample.rs` has the details and the file's format.
+
+## Pipelines the host card refuses
+
+A driver can refuse a translated program's pipeline (`E_INVALIDARG`) that
+another card's takes: the log's "host pipeline: refused" line. Seen on a
+player's NVIDIA laptop GPU for three 1024-thread compute programs
+(`CS_CalcRasterClassificationListCounts` `eae3498e6553afa8`,
+`CS_CalcRTClassificationListCounts` `67353810417f6c19`,
+`CS_WriteRTClassificationResults` `4e9b58cc637d9272`), which an RTX 5080
+takes; minutes later the laptop's device hung.
+
+- At the start the log's "host GPU" line names the card, its driver
+  version (NVIDIA's as its tools show it) and whether it has the device
+  features the translations use; a card without one of them also gets an
+  error line naming it.
+- A refused compute pipeline is made once more from the program's
+  conservative translation: the same code without its `WaveSize` pin where
+  every wave of the card has that size anyway (NVIDIA: 32). The log says it
+  loudly, with the program's name, whether that one is taken or not.
+- A dispatch of a program still without a pipeline is dropped. From the
+  first such drop on, every indirect draw and dispatch has its records
+  bounded on the card before they are read (a pass of ours per execution),
+  so arguments or counts that program would have written cannot run the card
+  until the display driver resets.
+- `LARP_D3D12_DRED` (device-removed data: breadcrumbs and page faults in the
+  removal report, at some cost): `1` on, `0` off; unset, it is on for the one
+  start after a run whose device was removed without it (the mark is
+  `dred-next-start` in the pipeline cache folder).
+- `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the listed
+  compute programs' pipelines are taken as refused, without asking the
+  driver; `:all` refuses the conservative retry too.
+- `larp translate --conservative` translates as the retry does
+  (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
+
+## Shadow tile balance cap
+
+`LARP_TILE_BALANCE_CAP=1` stops `CS_ShadowTileBalanceRTCost`'s loops after
+1,024 rounds instead of 4,096 (Darner's default; cafe measured 0.88 ms less a
+frame on an RTX 2080 Ti). Off by default: with it, run LA2 showed the sun
+shadow in 16 x 16 tile staircases that grew over the run (shorts, railings).
+
+## Older cards (GeForce GTX 10)
+
+At the start the log's `host GPU` line has the card's features and a warning follows for each
+one it lacks. A GTX 1080 Ti (Pascal) lacks mesh shaders
+(every mesh draw is dropped: most of the world is not drawn yet), ray tracing tier 1.1 (ray
+tracing is off), barycentrics and a pixel program's stencil reference output (programs that
+need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also where DLSS was
+asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
+newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
+
+## Tester package
+
+`scripts\package-testers.ps1` makes the package for testers in CNF's release
+layout (`bin\larp.exe` and its runtime, `configure.cmd`, `series-x.cmd`,
+`series-s.cmd`, `options.ini`), with the launcher, `README.txt`
+(`package\README.txt`: what is new compared to CNF's larp, how to start;
+keep its "What is new" list current), `BUILD.txt` (commit, date, what is in
+it), `SOURCE-OFFER.txt` (GPL-3.0 section 6(b): the package holds no source),
+`LICENSE`, `CREDITS.md` and `licenses\` (`package\licenses`: the runtime's
+official licence texts; `SOURCES.txt` names where each came from). It writes
+a folder and its `.zip` outside the repository (default
+`%USERPROFILE%\larp-packages`) and uploads nothing.
+
+```powershell
+$env:LARP_SHADERS_DIR = 'C:/path/to/larp-shaders'
+.\scripts\package-testers.ps1 -Branch larp-dilih [-Commit <rev>]
+```
+
+- The build is a clean checkout of that commit in `-BuildDir` (default
+  `C:\build\larp-dilih`, outside the user profile), removed at the end
+  (`-KeepBuild` leaves it). The script stops if `larp.exe` or the launcher
+  holds a path of this PC's user. The package's own files come from the
+  script's checkout, so any commit can be packaged.
+- `-Shaders include` (default, the owner's decision of 2026-12-05) packs the
+  compiled replacement shaders built from `LARP_SHADERS_DIR`; `exclude`
+  leaves `bin\shader-replace` empty (larp stops at its start without the
+  folder) and the translator's output runs for those programs.
+- `-Runtime` (default `%USERPROFILE%\larp-play\bin`, read only) gives the
+  Agility SDK runtime (`D3D12\`, the version `agility.rs` names), `dlss\`
+  and `fsr\`; `-VcRedist` the Visual C++ runtime (default: the installed
+  Visual Studio's newest x64 redistributable). When either changes version,
+  fetch the matching licence into `package\licenses` and update `SOURCES.txt`.
+- `SOURCE-OFFER.txt` names no person (the owner's decision): it asks for
+  the source in the channel or server the package came from. `-Contact`
+  replaces that sentence.
+
+Position fetch stays off and its preview runtime (`D3D12-sm610`,
+`shader-replace-610`) is never packaged; neither are game files, saves,
+caches or logs. The script checks every file against an allowlist before it
+zips.
+

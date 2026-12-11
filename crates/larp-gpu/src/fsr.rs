@@ -89,6 +89,8 @@ const _: () = {
 };
 
 const OUTPUT: usize = 6;
+/// The reactive mask's place in the dispatch's resources.
+const REACTIVE: usize = 4;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
 const REQUIRED: [usize; 3] = [0, 1, 2];
@@ -97,6 +99,49 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+/// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`.
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+/// `LARP_FSR_AUTO_EXPOSURE=0`: the upscaler made without the title's auto
+/// exposure (FSR 4's dark, half-bright shadows on RDNA 3 and 4; lobomfz's xmem fork
+/// PR #442, homie amd-test e576f3f25). Off unless asked.
+fn without_auto_exposure() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LARP_FSR_AUTO_EXPOSURE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// `LARP_FSR_PRE_EXPOSURE=<number above 0>`: the pre-exposure each dispatch
+/// gives, in place of the title's (`0.25` with `LARP_FSR_AUTO_EXPOSURE=0`
+/// for FSR 4's dark shadows).
+fn pre_exposure() -> Option<f32> {
+    static PRE: OnceLock<Option<f32>> = OnceLock::new();
+    *PRE.get_or_init(|| {
+        let set = std::env::var("LARP_FSR_PRE_EXPOSURE").ok()?;
+        let pre = set.trim().parse::<f32>().ok().filter(|p| p.is_finite() && *p > 0.0);
+        if pre.is_none() {
+            tracing::warn!(value = %set, "LARP_FSR_PRE_EXPOSURE ignored: not a number above 0");
+        }
+        pre
+    })
+}
+
+/// `LARP_FSR_VERSION=<version or its start>` (`3`, `3.1`, `4.0.2`): the
+/// first of the runtime's upscalers whose version name it starts, in place of
+/// the newest (FSR 3.1 on an RDNA 4 card, say; homie amd-test 63a8adf4b).
+fn override_version() -> Option<ffx::OverrideVersion> {
+    let want = std::env::var("LARP_FSR_VERSION").ok()?;
+    let want = want.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let versions = ffx::versions(ffx::CREATE_UPSCALE);
+    let Some((id, name)) = versions.iter().find(|(_, name)| name == want || name.starts_with(&format!("{want}."))) else {
+        tracing::warn!(asked = want, have = ?versions, "LARP_FSR_VERSION: no such upscaler in AMD's runtime; the newest used");
+        return None;
+    };
+    tracing::info!(asked = want, taken = %name, id = format_args!("{id:#x}"), "FSR: upscaler version (LARP_FSR_VERSION)");
+    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: *id })
+}
 
 /// The runtime's answer, at the first ask.
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
@@ -233,12 +278,20 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = override_version();
+    // The chain: backend, then the title's version, then the override.
+    let mut last = &mut backend.header;
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+        last.next = &mut version_desc.header;
+        last = &mut version_desc.header;
     }
+    if let Some(o) = &mut override_desc {
+        last.next = &mut o.header;
+    }
+    let flags = if without_auto_exposure() { title.flags & !AUTO_EXPOSURE } else { title.flags };
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        flags,
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -300,7 +353,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -364,6 +417,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        // The title names no reactive mask: ours, where it is asked for
+        // (`crate::reactive`, `LARP_DLSS_AUTO_REACTIVE`), as DLSS gets it;
+        // it stands in the compute-read state FSR takes.
+        if missing.is_empty() {
+            crate::reactive::dispatching(named[0] as usize, list.id());
+        }
+        let own_mask = (missing.is_empty() && host[REACTIVE].is_none())
+            .then(|| host[0].and_then(|now| crate::reactive::mask(list, now, title.render)))
+            .flatten();
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -376,9 +438,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            if let Some(mask) = &own_mask {
+                d.resources[REACTIVE] = ffx::resource(mask, ffx::STATE_COMPUTE_READ);
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            if let Some(pre) = pre_exposure() {
+                d.pre_exposure = pre;
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -398,6 +466,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };
+        // The mask tinted over the picture, where asked for (`crate::reactive`).
+        if result == ffx::OK
+            && let Some(o) = host[OUTPUT]
+        {
+            crate::reactive::show_over(list, o, title.render, title.upscale);
+        }
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.

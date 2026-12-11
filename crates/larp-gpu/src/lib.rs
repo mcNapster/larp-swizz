@@ -26,11 +26,13 @@ mod barriers;
 mod byteviews;
 pub mod nvprofile;
 mod pix;
+mod posfetch;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod drivercache;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -51,11 +53,18 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+mod gbuffer;
+mod reactive_trace;
+mod reactive;
+mod rrdecode;
+pub mod mfg_unlock;
+pub mod mfg_unlocker;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
 pub mod capture;
 pub mod console;
+pub mod cpus;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -63,9 +72,11 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+mod cpusample;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod perf_flags;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -74,7 +85,24 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+pub mod hdr;
 mod host;
+mod hostcaps;
+// `LARP_HOST_STALL=report`: host create and release calls timed (cnf-extras).
+#[allow(dead_code)] // report hooks on paths this tree has not wired
+mod hoststall;
+// `LARP_HITCH_LOG=<ms>`: what the layer did in each long frame (swizz).
+mod hitch;
+// `LARP_BIND_FAST=1`: a list's notes of a pipeline it had already, skipped (from dilih via SHADDER).
+mod bindfast;
+// `LARP_COPY_SLABS=report|verify|1`, `LARP_ONE_MAKER=report|1`: small host
+// copies from standing heaps; one maker per new copy (cnf-extras).
+mod copyslab;
+/// `LARP_VIEW_HOLD=report`: the view lock's holds (cnf-extras; off when unset).
+#[allow(dead_code)] // report hooks on paths this tree has not wired
+mod viewhold;
+/// `LARP_BUFFER_AHEAD=report|1`: buffer host copies made by a worker at the title's view write (cnf-extras).
+mod bufahead;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
@@ -87,7 +115,9 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod skodar;
 pub mod streamline;
+pub mod vendor;
 pub mod regions;
 pub mod resource;
 pub mod root;
@@ -97,6 +127,7 @@ mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+mod postfx;
 mod memory;
 mod shadow;
 mod safecopy;
@@ -107,13 +138,16 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
+mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
-mod planes;
+pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
@@ -127,6 +161,7 @@ mod writers;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
+pub use stall::{exit_summaries, exit_summary_from, our_wait_open};
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
 /// timed with our own memory-map calls in diagnostics builds.
@@ -192,3 +227,9 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// A switch that is on unless its variable is `0` (the DILIH ports' `LARP_*`
+/// switches, on by default).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}

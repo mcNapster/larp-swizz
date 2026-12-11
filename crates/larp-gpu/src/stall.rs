@@ -244,9 +244,83 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// Whether a thread of ours is in one of the layer's own waits now: any slot
+/// noting something other than [`Doing::Nothing`] or [`Doing::Idle`] (a
+/// lock of ours, the card, the line of submissions, a wide refresh, a
+/// pipeline made or waited for, a guard fault's handler). For the title's
+/// watchdog feed (`larp-hle` stallfeed, `LARP_FEED_ON_STALL`): relaxed
+/// loads of at most [`SLOTS`] words, called once a second.
+pub fn our_wait_open() -> bool {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+}
+
+/// The layer's end-of-run summary lines ([`on_exit`]), and the other
+/// crate's summary that runs them too ([`exit_summary_from`]).
+static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+static EXIT_FIRST: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Adds `f` to the end-of-run summaries ([`exit_summaries`]); callers add
+/// theirs once.
+pub(crate) fn on_exit(f: fn()) {
+    EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Every end-of-run summary of this crate ([`on_exit`]: card waits), once
+/// a run; later calls do nothing. Each under `catch_unwind`.
+pub fn exit_summaries() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Relaxed) {
+        return;
+    }
+    let fns = EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in fns {
+        let _ = std::panic::catch_unwind(f);
+    }
+}
+
+/// `f` (the runtime crate's whole summary, which calls [`exit_summaries`]
+/// itself) is what the C runtime's exit runs ([`start`] registers it at
+/// the first frame).
+pub fn exit_summary_from(f: fn()) {
+    let _ = EXIT_FIRST.set(f);
+}
+
+/// At the C runtime's exit: registered at the first frame, after the
+/// loader's own exit function (which ends every other thread and detaches
+/// the title's images), so it runs before that one, with every thread
+/// still there.
+extern "C" fn at_crt_exit() {
+    let _ = std::panic::catch_unwind(|| match EXIT_FIRST.get() {
+        Some(f) => f(),
+        None => exit_summaries(),
+    });
+}
+
+/// Every thread's stack and every noted wait now, under `why` (for a bound
+/// that ends the run, `LARP_CARD_WAIT`): the stall report's lines, then the
+/// stacks even if a stall printed them once before.
+pub(crate) fn stall_stacks_now(why: &str) {
+    say(why);
+    let Some(dump) = STACKS.get() else {
+        tracing::warn!("stall: {why}; no stack printer registered");
+        return;
+    };
+    tracing::warn!("stall: {why}; every thread's stack follows");
+    dump();
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    static EXIT: std::sync::Once = std::sync::Once::new();
+    EXIT.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        // SAFETY: registers a function of ours with the C runtime.
+        unsafe { atexit(at_crt_exit) };
+    });
     if after_s() == 0 {
         return;
     }
@@ -267,6 +341,7 @@ pub(crate) fn start() {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
+                freeze_stacks(frame, since.elapsed());
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
@@ -278,6 +353,54 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// The freeze catcher (`LARP_FREEZE_STACKS_MS`, 500 by default; 0 off;
+/// swizz): when no frame has begun for that long, every thread's stack once
+/// for that frame, so a freeze of a second or two in play (the hitch log's
+/// "rest": time outside the layer's own work) says where the title's
+/// threads were. Not in the first 90 s (loading), at most 12 a run and 15 s
+/// apart; each costs a few milliseconds of stopped threads, inside a frame
+/// already that late.
+fn freeze_stacks(frame: u64, without: std::time::Duration) {
+    static AFTER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: std::sync::Mutex<Option<(u64, std::time::Instant)>> = std::sync::Mutex::new(None);
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let after = *AFTER.get_or_init(|| {
+        std::env::var("LARP_FREEZE_STACKS_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500)
+    });
+    let started = *STARTED.get_or_init(std::time::Instant::now);
+    if after == 0 || (without.as_millis() as u64) < after || started.elapsed().as_secs() < 90 {
+        return;
+    }
+    // A second look at twice the time, in the same freeze: what stayed where
+    // it was is what the frame waited on.
+    static SECOND: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let again = last.is_some_and(|(f, _)| f == frame);
+    if again {
+        let mut second = SECOND.lock().unwrap_or_else(|e| e.into_inner());
+        if *second == Some(frame) || (without.as_millis() as u64) < 2 * after {
+            return;
+        }
+        *second = Some(frame);
+    } else if last.is_some_and(|(_, at)| at.elapsed().as_secs() < 15) || COUNT.load(Relaxed) >= 12 {
+        return;
+    }
+    let Some(dump) = STACKS.get() else { return };
+    if !again {
+        *last = Some((frame, std::time::Instant::now()));
+    }
+    let n = COUNT.fetch_add(1, Relaxed) + 1;
+    tracing::warn!(
+        frame,
+        ms = without.as_millis() as u64,
+        n,
+        "freeze: no frame begun for {} ms; every thread's stack follows (LARP_FREEZE_STACKS_MS, {n} of at most 12)",
+        without.as_millis()
+    );
+    crate::cpusample::alone(*dump);
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
@@ -302,7 +425,7 @@ fn stacks(why: &str) {
         return;
     }
     tracing::warn!("stall: {why}; every thread's stack follows (said once)");
-    dump();
+    crate::cpusample::alone(*dump);
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.

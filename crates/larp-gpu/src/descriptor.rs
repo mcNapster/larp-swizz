@@ -11,6 +11,7 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod setnames;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -133,6 +134,13 @@ impl Heap {
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
+
+#[cfg(test)]
+pub(crate) fn test_view_heap() -> Box<Heap> {
+    Box::new(Heap { object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+}
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
@@ -317,7 +325,8 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         // Both caches are keyed by the HostHeap's address, which a later
-        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        // Box<Heap> may reuse. Drop them before this heap's fields go
+        // (upstream larp #1836).
         if let Some(Some(host)) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
@@ -657,6 +666,40 @@ fn shape_number(shape: Shape) -> Option<u32> {
     Some(n)
 }
 
+/// The number of `shape`, whose hash is `h`, if it has one: from the
+/// thread's own list or [`SHAPE_INDEX`], with no lock and none numbered.
+fn shape_known(shape: &Shape, h: u64) -> Option<u32> {
+    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
+        Some(Some((s, n))) if s == shape => Some(*n),
+        _ => None,
+    });
+    known.or_else(|| shape_indexed(shape, h).ok())
+}
+
+/// (`LARP_VIEW_SHAPES`, [`setnames`]) The record words of `view`, a placed
+/// buffer view at `address` of shape `shape`: a ring name for a view of
+/// per-frame memory whose shape has no number and was not seen in earlier
+/// frames, else the shape's number and the address as before.
+fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
+    let h = shape_hash(&shape);
+    if shape_known(&shape, h).is_some() || !stage::per_frame(view) || setnames::recurring(h) {
+        return shape_number(shape).map(|n| placed_words(n, address));
+    }
+    if let Some(name) = setnames::name(view) {
+        return Some(placed_words(setnames::FRAMED_SHAPE, name));
+    }
+    shape_number(shape).map(|n| placed_words(n, address))
+}
+
+/// Whether the record words `i`, `generation` name a view by the ring of
+/// `LARP_VIEW_SHAPES` ([`setnames`]).
+fn is_ring_named(i: u32, generation: u32) -> bool {
+    generation >> KIND_SHIFT == PLACED
+        && (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32 == setnames::FRAMED_SHAPE
+        && setnames::on()
+}
+
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line of a diagnostics
 /// build; the title's recording threads name tens of thousands a frame,
@@ -703,36 +746,7 @@ fn constant_of(i: u32, generation: u32) -> View {
 }
 
 /// A placed view's shape and its address.
-/// A view of placed memory with its descriptions' padding cleared: the
-/// title fills them on its stack and leaves the padding as it found it, so
-/// views of one shape differed there and every one was a new shape (in
-/// larp-dilih's measurement 4,000 new shapes a second from the first
-/// minute, never repeating; the shapes full at 11 minutes and every view of
-/// placed memory a table entry from then on, 13.9 million in 30 minutes,
-/// until Windows paged). The resource description's words 1 and 13
-/// (`crate::resource::placed_desc_key`); a shader view's word 3 (before its
-/// union, which a 64-bit member aligns to 16 bytes); a buffer view's word 9
-/// (its union's end). The host reads none of them. Ported from larp-dilih
-/// 1.2 (RicerBoy/DropItLikeItsHot 48e671e). `LARP_PLACED_PADDING=0`: kept
-/// as the title wrote them.
-pub(crate) fn canonical_placed(unordered: bool, resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
-    const BUFFER: u32 = 1;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("LARP_PLACED_PADDING").is_none_or(|v| v != "0")) {
-        return (resource, desc);
-    }
-    if !unordered {
-        desc[3] = 0;
-    }
-    if desc[1] == BUFFER {
-        desc[9] = 0;
-    }
-    (crate::resource::placed_desc_key(&resource), desc)
-}
-
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let (resource, desc) = canonical_placed(unordered, *resource, *desc);
-    let (resource, desc) = (&resource, &desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
@@ -753,6 +767,9 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if is_ring_named(i, generation) {
+        return setnames::view(bits);
+    }
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
@@ -779,7 +796,8 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        if self.shapes >= SHAPES {
+        // (The last number is the ring's, `setnames::FRAMED_SHAPE`, while it is on.)
+        if self.shapes >= if setnames::on() { SHAPES - 1 } else { SHAPES } {
             return None;
         }
         let at = self.shapes;
@@ -834,6 +852,13 @@ fn words_for(view: View) -> [u32; 2] {
                 && let Some(shape) = shape_number(shape)
             {
                 return mip_words(shape, address);
+            }
+            if setnames::on()
+                && address >> PLACED_ADDRESS_BITS == 0
+                && resource[0] == 1
+                && let Some(words) = named_words(&view, shape, address)
+            {
+                return words;
             }
             if address >> PLACED_ADDRESS_BITS == 0
                 && let Some(shape) = shape_number(shape)
@@ -1374,6 +1399,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
+    if is_ring_named(i, generation) {
+        // (The ring's view holds it: none once its slot is taken again.)
+        return match placed_of(i, generation)? {
+            View::Placed(_, _, desc) => Some(u64::from(desc[10]) | u64::from(desc[11]) << 32),
+            _ => None,
+        };
+    }
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 
@@ -1453,13 +1485,13 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = normal_placed(false, resource, desc);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
-        let (resource, desc) = canonical_placed(false, resource, desc);
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1515,12 +1547,12 @@ fn event_record(handle: u64, view: View) {
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
 fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
-    let Some((heap, _)) = shader_slot(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return f();
     };
     if let Some(host) = heap.host.get() {
         return match host {
-            Some(host) => host.apart(f),
+            Some(host) => host.apart(index, f),
             None => f(),
         };
     }
@@ -1528,7 +1560,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(f)
+            host.apart(index, f)
         }
         _ => f(),
     }
@@ -1542,8 +1574,68 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let (resource, desc) = canonical_placed(true, resource, desc);
+        let (resource, desc) = normal_placed(true, resource, desc);
         placed_record(handle, View::Placed(true, resource, desc));
+    }
+}
+
+/// A placed view as the title gives it carries bytes no view reads: the padding of the resource
+/// description (words 1 and 13), of a shader resource view's description (word 3), and the
+/// union's words past the member of the view's dimension. The title leaves them as its stack held
+/// them, so nearly every view of placed memory was a shape of its own ([`Views`]: shapes are kept
+/// for the run), and their table filled and grew for as long as the game ran (in Darner: the
+/// 4,194,304 shapes full in 20 minutes on the water, then 3.3 GB more and the frame time doubled).
+/// Those bytes are cleared; the address (words 10 and 11) and every word the view's kind uses are
+/// kept as given. `LARP_PLACED_NORMAL=0`: kept as the title gave them, as before.
+///
+/// Ported from Darner (`darner-gpu` `descriptor.rs` `normal_placed`, GPL-3.0), without its
+/// `DARNER_PLACED_FOLD` (off there: it swapped clothing variants for single frames).
+fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+        return (resource, desc);
+    }
+    normal_placed_words(unordered, &mut resource, &mut desc);
+    (resource, desc)
+}
+
+/// [`normal_placed`]'s clearing, whatever the switch says.
+fn normal_placed_words(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    // The union's first word, and the words of the dimension's member (unknown dimensions keep
+    // all of them).
+    let (start, used) = if unordered {
+        (2, match desc[1] {
+            1 => 7,
+            2 => 1,
+            3 => 3,
+            4 => 2,
+            5 => 4,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            _ => 8,
+        })
+    } else {
+        desc[3] = 0;
+        (4, match desc[1] {
+            1 => 5,
+            2 => 3,
+            3 => 5,
+            4 => 4,
+            5 => 6,
+            6 => 1,
+            7 => 2,
+            8 => 3,
+            9 => 3,
+            10 => 5,
+            11 => 2,
+            _ => 6,
+        })
+    };
+    for w in &mut desc[(start + used).min(10)..10] {
+        *w = 0;
     }
 }
 
@@ -1752,30 +1844,63 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
-mod padding_tests {
-    use super::*;
+mod normal_placed_tests {
+    use super::normal_placed_words;
 
-    #[test]
-    fn views_differing_only_in_padding_share_a_shape() {
-        let mut ra = [7u32; 14];
-        let mut da = [5u32; 16];
-        (ra[0], ra[3], da[0], da[1], da[5]) = (1, 4096, 42, 1, 1024);
-        (da[10], da[11]) = (0x2345_0000, 0);
-        let (mut rb, mut db) = (ra, da);
-        (ra[1], ra[13], da[3], da[9]) = (0xdead_beef, 0x1234, 0x5555, 0x7777);
-        (rb[1], rb[13], db[3], db[9]) = (0x0bad_f00d, 0x9876, 0xaaaa, 0x3333);
-        assert_eq!(canonical_placed(false, ra, da), canonical_placed(false, rb, db));
-        assert_eq!(shape_of(false, &ra, &da), shape_of(false, &rb, &db));
-        // What the host reads stays: format, dimension, elements, address.
-        let (rc, dc) = canonical_placed(false, ra, da);
-        assert_eq!((rc[0], rc[3], dc[0], dc[1], dc[5], dc[10]), (1, 4096, 42, 1, 1024, 0x2345_0000));
+    fn normal(unordered: bool, resource: [u32; 14], desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+        let (mut r, mut d) = (resource, desc);
+        normal_placed_words(unordered, &mut r, &mut d);
+        (r, d)
     }
 
+    /// Two placed views alike but for the words their kind does not use (the padding after the
+    /// component mapping, the union's unused tail) come out the same; a used word, the address
+    /// and the shader view's own words still tell them apart (Darner's cases).
     #[test]
-    fn a_real_difference_is_still_a_new_shape() {
-        let (r, mut d) = ([1u32; 14], [3u32; 16]);
-        let a = shape_of(false, &r, &d).0;
-        d[0] = 4; // another format
-        assert_ne!(a, shape_of(false, &r, &d).0);
+    fn unused_view_words_are_cleared_and_used_ones_kept() {
+        let resource = [1, 0, 0, 0, 0x4000, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        // A structured buffer view: words 4-5 first element, 6 count, 7 stride, 8 flags; 3 and 9
+        // are not used.
+        let srv = [0, 1, 0x1688, 0, 16, 0, 64, 16, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
+        // An unordered buffer view: words 2-3 first element, 4 count, 5 stride, 6-7 counter
+        // offset, 8 flags; 9 is not used.
+        let uav = [0, 1, 16, 0, 64, 16, 0, 0, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
+        for (unordered, desc, unused, used) in [(false, srv, [3usize, 9], 6usize), (true, uav, [9, 9], 4)] {
+            let first = normal(unordered, resource, desc);
+            assert_eq!(first, (resource, desc), "a clean view stays as it is");
+            let mut noisy = desc;
+            for w in unused {
+                noisy[w] = 0xdead_beef;
+            }
+            assert_eq!(normal(unordered, resource, noisy), first, "unused words left out");
+            let mut other = desc;
+            other[used] += 1;
+            assert_ne!(normal(unordered, resource, other), first, "a used word counts");
+            let mut moved = desc;
+            moved[10] += 0x100;
+            assert_eq!(normal(unordered, resource, moved).1[10], desc[10] + 0x100, "the address is kept");
+        }
+        // A 2D texture view uses four words of the union (4-7): 8 and 9 go, and so does word 3.
+        let tex = [28, 4, 0x1688, 0x77, 0, 1, 0, 0, 0x55, 0x66, 0x2000, 0x6, 0, 0, 0, 0];
+        let mut want = tex;
+        want[3] = 0;
+        (want[8], want[9]) = (0, 0);
+        assert_eq!(normal(false, resource, tex).1, want);
+    }
+
+    /// The resource description's padding (words 1 and 13) goes; its other words stay.
+    #[test]
+    fn resource_padding_is_cleared() {
+        let clean = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+        let mut noisy = clean;
+        noisy[1] = 0xaaaa_aaaa;
+        noisy[13] = 0xbbbb_bbbb;
+        let desc = [0u32; 16];
+        for unordered in [false, true] {
+            assert_eq!(normal(unordered, noisy, desc).0, clean);
+            let mut other = clean;
+            other[12] = 4;
+            assert_ne!(normal(unordered, other, desc).0, clean);
+        }
     }
 }

@@ -172,7 +172,11 @@ impl NativeProgram {
     /// on the hosts the rule is for ([`crate::emit::by_hash`]).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        // (found in the code as stored, as `rules_for` digests them)
+        let strips = crate::emit::strips::patches(self);
         crate::emit::by_hash::replace_code(&mut code);
+        crate::emit::strips::apply(&strips, &mut code);
+        crate::tile_alloc::patch_on(self.stage, self.wave64, &mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;

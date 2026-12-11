@@ -6,16 +6,22 @@
 mod agility;
 mod census;
 mod copyback;
+mod defaults;
+mod display_mode;
+mod effects;
+mod weather;
+mod weather_dynamic;
 mod heap_events;
 mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
 mod translate;
-mod ultrawide;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -92,6 +98,11 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate as the layer's retry after a host refusal does
+        /// (`larp_shader::emit::translate_conservative`; with
+        /// `LARP_HOST_MIN_WAVE` and `LARP_HOST_MAX_WAVE` for the host's waves).
+        #[arg(long)]
+        conservative: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -127,10 +138,32 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Bundle the latest logs and settings into a `.zip` in the package's
+    /// logs folder, with the Windows user name and PC name taken out, for a
+    /// bug report (`ziplogs.rs`, from gamingwithhomie's larp).
+    ZipLogs,
     /// Put NVIDIA's shader heap setting into this program's driver profile
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Make the game's pipelines before play, outside the game: translate
+    /// the shaders in the given files (the game's shaders.rpf, its exe and
+    /// DLLs) and create every pipeline earlier runs listed, on every
+    /// processor, into the caches the game loads (`LARP_CACHE_DIR`). Run it
+    /// with the game's `LARP_*` switches; resumable.
+    Precompile {
+        /// Files or folders to translate the shaders of (none: only the listed pipelines).
+        paths: Vec<PathBuf>,
+        /// Only the pipelines runs drew with, and the compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return at once when nothing changed since the last precompile.
+        #[arg(long)]
+        if_needed: bool,
+        /// Threads (default: every logical processor).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -145,8 +178,36 @@ enum Console {
     SeriesS,
 }
 
+/// `LARP_DPI_AWARE=1` (swizz, off by default): the process is per-monitor
+/// DPI aware before any window is made. Without it, at a Windows scale
+/// above 100 % the system stretches the game's window as a bitmap (a
+/// 3440x1440 picture shown 4300x1800 at 125 %): softer, composited, never
+/// flipped straight to the screen. Aware, the window has the picture's own
+/// pixels (it looks smaller at a scale above 100 %: pick the resolution to
+/// match), and borderless fullscreen covers the monitor's real pixels.
+fn dpi_aware() {
+    if !std::env::var("LARP_DPI_AWARE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: a plain process setting, before any window exists.
+    let ok = unsafe { SetProcessDpiAwarenessContext(PER_MONITOR_V2) } != 0;
+    tracing::info!(ok, "window: per-monitor DPI aware (LARP_DPI_AWARE=1)");
+}
+
 fn main() -> Result<()> {
+    agility::choose();
+    // First, while no thread of ours exists and before anything reads a
+    // `LARP_` switch: the ported guards' defaults for `run` (`defaults.rs`).
+    let defaulted = defaults::apply();
     larp_core::logging::init();
+    defaults::say(&defaulted);
+    dpi_aware();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -173,13 +234,14 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            conservative,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs, conservative)
         }
         Command::Run {
             exe,
@@ -192,7 +254,9 @@ fn main() -> Result<()> {
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
+        Command::ZipLogs => ziplogs::run(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
     }
 }
 

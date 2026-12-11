@@ -59,8 +59,11 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+            // The code without its comments and spacing (mythical-larp
+            // f1469d7): an edit to a comment keeps every translation.
+            let code = code_of(source);
+            hash.update(&(code.len() as u64).to_le_bytes());
+            hash.update(code.as_bytes());
         }
         hash.update(env!("CARGO_PKG_VERSION").as_bytes());
         hash.update(&limit.to_le_bytes());
@@ -72,8 +75,22 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then), and the switches whose default is the host's
+        // vendor (`LARP_LOOP_EXIT` and the other AMD switches): their names
+        // in `SWITCHES` below see only what the environment says.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            // On NVIDIA, graphics stages add the host's zero to their user-data rows
+            // (`larp_shader::emit::USER_ZERO`).
+            u8::from(larp_shader::emit::nv_user_zero()),
+            u8::from(larp_shader::emit::bvh_fences()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::mad64_carry_dwords()),
+        ]);
+        // And whether its waves are all of one size, where the conservative translation
+        // leaves the wave-size pin out (`host_shader_conservative`).
+        hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -91,6 +108,125 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// Rust source without its comments, each run of spacing one space:
+/// what a translation follows from. Strings, raw strings and character
+/// literals are kept whole (a `//` in one is no comment); block comments
+/// nest, as Rust's do.
+fn code_of(source: &str) -> String {
+    let b = source.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    let mut space = false;
+    let push = |out: &mut Vec<u8>, space: &mut bool, bytes: &[u8]| {
+        if *space && !out.is_empty() {
+            out.push(b' ');
+        }
+        *space = false;
+        out.extend_from_slice(bytes);
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            space = true;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            space = true;
+        } else if c.is_ascii_whitespace() {
+            space = true;
+            i += 1;
+        } else if c == b'r' && matches!(b.get(i + 1), Some(b'"') | Some(b'#'))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            // A raw string: r, hashes, a quote, to a quote and as many hashes.
+            let start = i;
+            let mut j = i + 1;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                push(&mut out, &mut space, &b[i..i + 1]);
+                i += 1;
+                continue;
+            }
+            let hashes = j - i - 1;
+            j += 1;
+            loop {
+                match b.get(j) {
+                    None => break,
+                    Some(b'"') if b[j + 1..].iter().take(hashes).filter(|&&h| h == b'#').count() == hashes
+                        && b.len() >= j + 1 + hashes =>
+                    {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            push(&mut out, &mut space, &b[start..j.min(b.len())]);
+            i = j;
+        } else if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+            push(&mut out, &mut space, &b[start..i]);
+        } else if c == b'\'' {
+            // A character literal ('x', '\n', '\u{..}'), else a lifetime.
+            let end = if b.get(i + 1) == Some(&b'\\') {
+                b[i + 2..].iter().position(|&x| x == b'\'').map(|p| i + 3 + p)
+            } else {
+                // One character of any width, then the closing quote.
+                let len = source[i + 1..].chars().next().map_or(0, char::len_utf8);
+                (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 2 + len)
+            };
+            let end = end.unwrap_or(i + 1);
+            push(&mut out, &mut space, &b[i..end]);
+            i = end;
+        } else {
+            // Up to the next byte that may start something else.
+            let start = i;
+            i += 1;
+            while i < b.len() && !matches!(b[i], b'/' | b'"' | b'\'' | b'r') && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push(&mut out, &mut space, &b[start..i]);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// This translator's key ([`build`]) as hex: what a precompile filled the
+/// cache for, to be the same as the run's.
+pub(crate) fn key_hex() -> String {
+    build().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Translates `container` into the cache if it is not there (`larp
+/// precompile` over the game's files); whether it translates.
+pub fn translate_into_cache(container: &[u8]) -> bool {
+    crate::descriptor::host::probe_view_limit();
+    host_shader(container).is_ok()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -104,6 +240,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The conservative translation (`larp_shader::emit::translate_conservative`), for the retry
+/// after the host refused a compute program's pipeline: an entry of its own.
+pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_conservative(c).map_err(|e| e.to_string());
+    translation(container, "shader-conservative.dxil", translate)
 }
 
 fn translation(
@@ -416,4 +559,64 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+#[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use larp_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+mod code_of_tests {
+    use super::code_of;
+
+    #[test]
+    fn comments_and_spacing_leave_the_key_and_code_does_not() {
+        let a = "fn x() { // hi\n  let s = \"a // b\"; /* c /* d */ e */ let c = '/'; let l: &'a str = r#\"x\"y\"#; }";
+        let b = "fn x() {\n let s = \"a // b\";   let c = '/'; let l: &'a str = r#\"x\"y\"#; } // other";
+        assert_eq!(code_of(a), code_of(b));
+        assert_ne!(code_of(a), code_of(&a.replace("a // b", "a // c")));
+        assert_ne!(code_of(a), code_of(&a.replace("let s", "let t")));
+    }
 }

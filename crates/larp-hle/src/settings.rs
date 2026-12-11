@@ -24,6 +24,7 @@
 
 mod file;
 mod menu;
+mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -32,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -84,8 +85,13 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if self.def.key == "taa" && taa_bypassed() => "default (0: DLSS/FSR)".to_owned(),
             None => match self.title {
-                Some(v) => format!("title ({})", self.number(v)),
+                // A value `floor` raises is not the title's: say what runs.
+                Some(v) => match floor(self.def.key, None, v, false) {
+                    Some(ours) => format!("default ({})", self.number(ours)),
+                    None => format!("title ({})", self.number(v)),
+                },
                 None => "title".to_owned(),
             },
         }
@@ -125,6 +131,28 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The output size this run gives the title (the environment's, else the
+/// file's), after [`load`]; `None` when the title keeps its saved one.
+pub fn output_size() -> Option<(u32, u32)> {
+    let state = state();
+    let opt = state.as_ref()?.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    opt.written().map(size_of)
+}
+
+/// Whether the title lays its UI out on 3840x2160 (16:9) and scales it
+/// onto the output, as [`ui_layout`] has it: at every output but 4K, unless
+/// `LARP_LEGACY_UI=0`.
+pub fn legacy_ui() -> bool {
+    legacy_ui_at(output_size())
+}
+
+/// [`legacy_ui`] for an output of `output` (`None`: the title's own,
+/// 3840x2160). Takes no lock: [`applying`] holds the state's.
+fn legacy_ui_at(output: Option<(u32, u32)>) -> bool {
+    std::env::var("LARP_LEGACY_UI").as_deref().map(str::trim) != Ok("0")
+        && output.is_some_and(|(w, h)| w > 0 && h > 0 && (w, h) != (3840, 2160))
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
@@ -170,6 +198,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" if s.target == Target::FrameGenerator => Some(3.0),
+            // The larp-framegen build's name for Skodar.
+            t if s.target == Target::FrameGenerator && t.eq_ignore_ascii_case("streamline") => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -177,8 +208,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::Exposure => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+        },
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // on or off, or the variable's 1 or 0.
+        Target::MfgUnlock | Target::MfgUnlocker => match text.trim() {
+            "1" => Some(1.0),
+            "0" => Some(0.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -186,15 +227,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2, or one of the option's own values.
-        Target::TextureDetail => match text.trim() {
+        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+        // option's own values.
+        Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" => Some(2.0),
+            "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
     };
@@ -223,8 +267,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
+        Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -237,9 +285,12 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
+        Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
+        Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -253,8 +304,33 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// Reads the settings file at `path`, writing it with its defaults first
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
+/// A settings file's text (upstream #1730): UTF-16 by its byte order mark,
+/// else UTF-8 with any byte that is not (a code page's accented letter in a
+/// comment) replaced, and without a leading byte order mark. Read as strict
+/// UTF-8, such a file was refused whole: none of its values was used, and
+/// the menu's next change wrote it anew from what it had, nothing.
+fn read_text(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    let utf16 = |le: bool| {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    let text = match bytes.get(..2) {
+        Some([0xFF, 0xFE]) => utf16(true),
+        Some([0xFE, 0xFF]) => utf16(false),
+        _ => String::from_utf8_lossy(&bytes).into_owned(),
+    };
+    Ok(match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    })
+}
+
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -278,6 +354,17 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
+    // Read lossily: a menu change saves the file as UTF-8, and such a byte
+    // stays U+FFFD from then on, so say where it is while it can be fixed.
+    for (i, line) in text.lines().enumerate() {
+        if line.contains('\u{FFFD}') {
+            tracing::warn!(
+                "settings: {} line {}: a byte that is not text in UTF-8 or UTF-16, read as U+FFFD (a change in the menu saves it that way)",
+                path.display(),
+                i + 1
+            );
+        }
+    }
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -383,15 +470,6 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
-}
-
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
-pub fn output_size() -> Option<(u32, u32)> {
-    let guard = state();
-    let s = guard.as_ref()?;
-    let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -543,9 +621,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => None,
+            | Target::MfgUnlock
+            | Target::MfgUnlocker
+            | Target::TextureDetail
+            | Target::FirstPerson => None,
         }
     }
 }
@@ -569,9 +651,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => {}
+            | Target::MfgUnlock
+            | Target::MfgUnlocker
+            | Target::TextureDetail
+            | Target::FirstPerson => {}
         }
     }
 }
@@ -588,13 +674,14 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let bypass_taa = taa_bypassed();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match floor(o.def.key, o.written(), was, bypass_taa) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -619,6 +706,16 @@ pub unsafe fn applying(block: *mut u8) {
         }
     }
     // SAFETY: the caller's block, writable.
+    unsafe { motion_blur_floor(block) };
+    // The frame-rate cap as it stands, for Reflex's frame limiter (`LARP_REFLEX_LIMIT`).
+    if let Some((at, kind)) = SETTINGS.iter().find(|d| d.key == "frame_rate").and_then(|d| match d.target {
+        Target::Field { at, kind } => Some((at, kind)),
+        _ => None,
+    }) {
+        // SAFETY: inside the block (the table), by the caller.
+        larp_gpu::reflex::set_frame_cap(unsafe { read(block, at, kind) });
+    }
+    // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
         println!(
@@ -629,6 +726,167 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
+/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at least
+/// (owner); the title's own value is Low. The blocky-tile bug is not this setting's (ISSUES.md).
+///
+/// With DLSS or FSR answering, the title's own TAA left on filters the frame twice over
+/// (ghosting, halos round bright edges); DelusionFix 1.5.2, with the wave32 lighting and
+/// reflection rules of larpcity/larp#1691, keeps the title's default with external upscalers.
+/// So `taa` is the title's unless `LARP_BYPASS_GAME_TAA=1` makes it 0 where the settings do
+/// not give it (larp 1.1.11, gamingwithhomie's bypass, now opt-in).
+fn floor(key: &str, written: Option<f64>, title: f64, bypass_taa: bool) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    // Soft shadows left at "default" run at Low: above it the soft-shadow pass leaves 16 x 16 blocky
+    // tiles on lit floors, walls and people (larp-dilih 1.2; its ISSUES.md). A value the player
+    // picks (settings.ini, F10) is kept.
+    const SOFT_SHADOWS_DEFAULT: f64 = 0.0;
+    if key == "shadow_soft_shadows" && written.is_none() && title > SOFT_SHADOWS_DEFAULT {
+        return Some(SOFT_SHADOWS_DEFAULT);
+    }
+    if key == "taa" && written.is_none() && bypass_taa {
+        return Some(0.0);
+    }
+    written
+}
+
+/// The least motion blur that runs as "off": the switch on, a length of 1 pixel at most and a
+/// strength of 0.1 (on, limit, scale), under a pixel of blur on screen.
+const MOTION_BLUR_LEAST: (f64, f64, f64) = (1.0, 1.0, 0.1);
+
+/// The motion blur values to write for the title's `on`, `limit` and `scale`: `None` to leave
+/// them, else [`MOTION_BLUR_LEAST`]. Motion blur all the way down (the title's own menu slider at
+/// 0, which turns it off or one of its values to 0) gives blocky, black or broken pictures here,
+/// while the slider at 1 (the least blur) is fine (players' reports, 2026-12-06): off is run as
+/// the least blur, through the path that works.
+fn motion_blur_kept(on: f64, limit: f64, scale: f64) -> Option<(f64, f64, f64)> {
+    let off = on == 0.0 || !(limit > 0.0) || !(scale > 0.0);
+    off.then_some(MOTION_BLUR_LEAST)
+}
+
+/// [`motion_blur_kept`] on `block`, unless `LARP_MOTION_BLUR_ZERO=1` keeps the title's values.
+/// Says the title's values whenever they change (which of them its menu's slider moves).
+///
+/// # Safety
+/// `block` must be the title's settings block, writable.
+unsafe fn motion_blur_floor(block: *mut u8) {
+    let at = |key: &str| {
+        SETTINGS.iter().find(|d| d.key == key).and_then(|d| match d.target {
+            Target::Field { at, kind } => Some((at, kind)),
+            _ => None,
+        })
+    };
+    let (Some(on), Some(limit), Some(scale)) = (at("motion_blur"), at("motion_blur_limit"), at("motion_blur_scale")) else {
+        return;
+    };
+    // SAFETY: inside the block (the table), by the caller.
+    let was = unsafe { (read(block, on.0, on.1), read(block, limit.0, limit.1), read(block, scale.0, scale.1)) };
+    static SAID: std::sync::Mutex<Option<(u64, u64, u64)>> = std::sync::Mutex::new(None);
+    let bits = (was.0.to_bits(), was.1.to_bits(), was.2.to_bits());
+    let fresh = SAID.lock().map(|mut s| s.replace(bits) != Some(bits)).unwrap_or(false);
+    let keep_zero = std::env::var_os("LARP_MOTION_BLUR_ZERO").is_some_and(|v| v == "1");
+    let made = if keep_zero { None } else { motion_blur_kept(was.0, was.1, was.2) };
+    if let Some((o, l, s)) = made {
+        // SAFETY: as above, writable (the caller).
+        unsafe {
+            write(block, on.0, on.1, o);
+            write(block, limit.0, limit.1, l);
+            write(block, scale.0, scale.1, s);
+        }
+    }
+    if fresh {
+        println!(
+            "settings       motion blur: the title's on {} limit {} scale {}{}",
+            was.0,
+            was.1,
+            was.2,
+            match made {
+                Some((_, l, s)) => format!("; off runs as the least blur (limit {l}, scale {s}; LARP_MOTION_BLUR_ZERO=1 keeps 0)"),
+                None if keep_zero => " (kept: LARP_MOTION_BLUR_ZERO=1)".to_owned(),
+                None => String::new(),
+            }
+        );
+    }
+}
+
+/// Whether the title's TAA is turned off for DLSS or FSR (see [`floor`]): only when asked.
+fn taa_bypassed() -> bool {
+    larp_gpu::dlss::external_active() && bypass_game_taa()
+}
+
+fn bypass_game_taa() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_BYPASS_GAME_TAA").is_ok_and(|v| {
+            let t = v.trim();
+            ["1", "true", "on", "yes"].iter().any(|w| t.eq_ignore_ascii_case(w))
+        })
+    })
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor;
+
+    #[test]
+    fn motion_blur_off_runs_as_the_least_blur() {
+        use super::{MOTION_BLUR_LEAST, motion_blur_kept};
+        // On with a length and a strength: left alone (the slider at 1 and above, F10's values).
+        assert_eq!(motion_blur_kept(1.0, 16.0, 1.0), None);
+        assert_eq!(motion_blur_kept(1.0, 4.0, 0.25), None);
+        // Off, or a length or a strength of 0: on, at the least blur.
+        assert_eq!(motion_blur_kept(0.0, 16.0, 1.0), Some(MOTION_BLUR_LEAST));
+        assert_eq!(motion_blur_kept(1.0, 0.0, 1.0), Some(MOTION_BLUR_LEAST));
+        assert_eq!(motion_blur_kept(1.0, 16.0, 0.0), Some(MOTION_BLUR_LEAST));
+        assert_eq!(motion_blur_kept(1.0, f64::NAN, 1.0), Some(MOTION_BLUR_LEAST));
+    }
+
+    #[test]
+    fn rt_sun_shadows_never_below_medium() {
+        assert_eq!(floor("rt_directional_shadows", None, 0.0, false), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", None, 1.0, false), None);
+        assert_eq!(floor("rt_directional_shadows", None, 2.0, false), None);
+        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0, false), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0, false), Some(3.0));
+        assert_eq!(floor("rt_local_shadows", None, 0.0, false), None);
+    }
+
+    #[test]
+    fn taa_off_under_a_pc_upscaler_unless_given() {
+        assert_eq!(floor("taa", None, 1.0, true), Some(0.0));
+        assert_eq!(floor("taa", None, 1.0, false), None);
+        assert_eq!(floor("taa", Some(1.0), 1.0, true), Some(1.0));
+        assert_eq!(floor("taa", Some(2.0), 1.0, true), Some(2.0));
+        assert_eq!(floor("sharpen", None, 1.0, true), None);
+    }
+
+    #[test]
+    fn soft_shadows_default_to_low_but_a_chosen_value_stays() {
+        assert_eq!(floor("shadow_soft_shadows", None, 2.0, false), Some(0.0)); // the title's High -> Low
+        assert_eq!(floor("shadow_soft_shadows", None, 0.0, false), None);
+        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0, false), Some(2.0)); // the player's High stays
+    }
+
+    #[test]
+    fn the_menu_names_the_value_that_runs_for_a_raised_default() {
+        let opt = |key: &str, title: f64| super::Opt {
+            def: larp_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap(),
+            wanted: None,
+            running: None,
+            queued: None,
+            title: Some(title),
+            env: None,
+        };
+        assert_eq!(opt("shadow_soft_shadows", 2.0).text(None), "default (low)");
+        assert_eq!(opt("shadow_soft_shadows", 0.0).text(None), "title (low)");
+        assert_eq!(opt("rt_directional_shadows", 0.0).text(None), "default (medium)");
+        assert_eq!(opt("rt_directional_shadows", 2.0).text(None), "title (high)");
     }
 }
 
@@ -688,6 +946,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         match *run {
             (0, _) | (_, 0) => {}
             (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            // `LARP_LEGACY_UI=0`: the UI laid out at the output's own shape
+            // (stretched where it is not 16:9), the title's way.
+            _ if std::env::var("LARP_LEGACY_UI").as_deref() == Ok("0") => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -757,13 +1018,16 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let bypass_taa = taa_bypassed();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        let picked = pick.map(|i| o.def.choices[i].value);
+        let picked = if o.def.key == "taa" { floor("taa", picked, 0.0, bypass_taa) } else { picked };
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = picked.or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };

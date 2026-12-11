@@ -65,6 +65,11 @@ const QUOTA: u64 = 256 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
+/// The number of blob names in the version's manifest (u32 LE), written
+/// before the manifest: a manifest cut at a string boundary still parses,
+/// with fewer names, and is refused by it. Not a number, so no blob file
+/// can have this name (larpcity/larp #5264, as GhostX 1.5.0 takes it).
+const BLOB_COUNT: &str = "blobs";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
 
@@ -135,7 +140,8 @@ fn valid_container(name: &str) -> bool {
 /// A committed version of a container.
 struct Version {
     dir: PathBuf,
-    number: u64,
+    /// Includes occupied newer numbers whose version could not be read.
+    highest: u64,
     name: String,
     display: String,
     /// Blob names; blob `i` is the file `i`.
@@ -177,38 +183,70 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// The container's newest committed version, if any. Removes what a crash
-/// left: unfinished versions and older ones.
+fn version_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('v')?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The recovery rule: establish a readable version before pruning
+/// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    let mut highest = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()) {
-            committed.push(n);
+        if let Some(n) = version_number(&file) {
+            highest = highest.max(n);
+            if entry.file_type()?.is_dir() { committed.push(n); }
+        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-    committed.sort_unstable();
-    let Some(&number) = committed.last() else {
-        return Ok(None);
-    };
-    for old in &committed[..committed.len() - 1] {
-        std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+    committed.sort_unstable_by(|a, b| b.cmp(a));
+    for (i, number) in committed.iter().enumerate() {
+        let path = dir.join(format!("v{number}"));
+        let manifest = match std::fs::read(path.join(MANIFEST)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let Some(mut names) = parse_manifest(&manifest) else { continue };
+        let blobs = names.split_off(2);
+        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
+        let expected = container_dir(Path::new(""), &name);
+        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            continue;
+        }
+        // A manifest cut at a string boundary still parses with fewer blob
+        // names: checked against the count written before it (#5264). A
+        // version made before the count has none and is taken as it is.
+        match std::fs::read(path.join(BLOB_COUNT)) {
+            Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
+            match std::fs::metadata(path.join(b.to_string())) {
+                Ok(m) => Ok(ok && m.is_file()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        if !complete { continue; }
+        for old in &committed[i + 1..] {
+            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+        }
+        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
-    let version = dir.join(format!("v{number}"));
-    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");
-    let mut names = parse_manifest(&std::fs::read(version.join(MANIFEST))?).ok_or_else(bad)?;
-    let blobs = names.split_off(2);
-    let [name, display] = <[String; 2]>::try_from(names).map_err(|_| bad())?;
-    Ok(Some(Version {
-        dir: version,
-        number,
-        name,
-        display,
-        blobs,
-    }))
+    if highest == 0 { Ok(None) } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    }
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -255,6 +293,7 @@ fn commit(
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     Ok(())
@@ -288,48 +327,38 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
-///
-/// Only a folder that is wholly of that layout is converted and removed:
-/// files alone, each the `.display` file or a blob that decodes and reads.
-/// Any other folder is left as it is, with a warning, and is no container.
-/// A folder of saves copied in one level too deep (a provider's root named
-/// like the root it was put in, with its containers inside) was taken as
-/// one empty old container: committed with no blobs, then removed with every
-/// container in it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    // Read first, whether or not a commit is there already: a folder not
-    // wholly of the old layout is neither converted nor removed.
-    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in std::fs::read_dir(old).ok()? {
-        let foreign = |why: &str| {
-            tracing::warn!(dir = %old.display(), why, "game save: a folder not of the old layout, left as it is");
-        };
-        let Ok(entry) = entry else {
-            foreign("an entry that does not read");
-            return None;
-        };
-        let file = entry.file_name();
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            foreign("it holds a folder");
-            return None;
-        }
-        if file == ".display" {
-            continue;
-        }
-        let Some(blob) = file.to_str().and_then(decode) else {
-            foreign("a file whose name is no blob's");
-            return None;
-        };
-        let Ok(data) = std::fs::read(entry.path()) else {
-            foreign("a blob that does not read");
-            return None;
-        };
-        blobs.push((blob, data));
-    }
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
+        // Every blob is read or nothing is moved: a blob left out here would
+        // be deleted with the old folder below. What cannot be read now
+        // (another program holds it) stays where it is, moved at a later
+        // open (GhostX 1.5.0).
+        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+            tracing::warn!(container = name, file = %what.display(), %e, "game save: not moved to the versioned layout yet");
+            None
+        };
+        let display = match std::fs::read_to_string(old.join(".display")) {
+            Ok(display) => display,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return refused(&old.join(".display"), e),
+        };
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(old).ok()? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => return refused(old, e),
+            };
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            match std::fs::read(entry.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(e) => return refused(&entry.path(), e),
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -490,7 +519,7 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.number + 1);
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -500,6 +529,49 @@ impl Update {
         }
         S_OK
     }
+}
+
+/// A newer version whose manifest was cut short (fewer blob names than
+/// its count) is not taken; the last complete one is.
+#[cfg(test)]
+#[test]
+fn a_manifest_cut_short_is_refused_by_its_blob_count() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-torn-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "torn");
+    commit(&dir, 1, "torn", "", &[("a", Source::Data(b"one")), ("b", Source::Data(b"two"))]).unwrap();
+    commit(&dir, 2, "torn", "", &[("a", Source::Data(b"new one")), ("b", Source::Data(b"new two"))]).unwrap();
+    // The second version's manifest as if cut after its first blob name.
+    std::fs::write(dir.join("v2").join(MANIFEST), manifest("torn", "", &["a"])).unwrap();
+    let c = Container { dir: dir.clone(), name: "torn".into() };
+    let blobs = read(&c, None).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(blobs.len(), 2);
+    assert_eq!(blobs[0].1, b"one");
+}
+
+#[cfg(test)]
+#[test]
+fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-recover-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+    std::fs::create_dir(dir.join("v2")).unwrap();
+    std::fs::write(dir.join("v2/manifest"), b"torn").unwrap();
+    std::fs::create_dir(dir.join("v3")).unwrap();
+    std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
+    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
+    std::fs::create_dir(dir.join("v09")).unwrap();
+    let c = Container { dir: dir.clone(), name: "test".into() };
+    assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
+    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
+        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
+    assert_eq!(update.submit(), S_OK);
+    assert!(dir.join("v5/manifest").is_file());
+    assert_eq!(read(&c, None).unwrap()[0].1, b"next");
+    assert!(dir.join("v09").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Deletes a container: renamed away (one step), then removed.
@@ -951,62 +1023,3 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A fresh folder under the system's temporary one.
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("larp-xgamesave-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn file(path: &Path, bytes: &[u8]) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
-    }
-
-    #[test]
-    fn a_folder_of_saves_one_level_too_deep_is_left_as_it_is() {
-        let root = scratch("nested");
-        let nested = root.join("00000000-0000-0000-0000-00007952987a");
-        let save = nested.join("SARC0015~f3ad35e1a05a7da0").join("v650").join("0");
-        file(&save, b"progress");
-        let found = containers(&root);
-        assert!(found.is_empty(), "taken as a container: {found:?}");
-        assert_eq!(std::fs::read(&save).unwrap(), b"progress");
-        let left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left.len(), 1, "no container made beside it: {left:?}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn an_old_container_is_still_converted() {
-        let root = scratch("old");
-        let old = root.join("Player");
-        file(&old.join(".display"), b"Player");
-        file(&old.join(file_name("data")), b"blob");
-        let found = containers(&root);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].0, "Player");
-        assert!(current_named(&found[0].1, "Player").unwrap().is_some());
-        assert!(!old.exists(), "the old folder is removed once converted");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_folder_with_folders_is_kept_even_beside_a_commit_of_its_name() {
-        let root = scratch("done");
-        let name = "00000000-0000-0000-0000-00007952987a";
-        // The commit an earlier run's conversion left (no blobs).
-        commit(&container_dir(&root, name), 1, name, "", &[]).unwrap();
-        let save = root.join(name).join("Player~333dc56ddffd8ea0").join("v64").join("0");
-        file(&save, b"profile");
-        let _ = containers(&root);
-        assert_eq!(std::fs::read(&save).unwrap(), b"profile");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}

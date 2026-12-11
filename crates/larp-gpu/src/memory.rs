@@ -454,8 +454,7 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
 }
 
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`
-/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
-/// lock is fine even when `MEMORY` was never made.
+/// is destroyed (`crate::descriptor::Heap::drop`; upstream larp #1836).
 pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
         .as_mut()

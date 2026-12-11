@@ -60,14 +60,24 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// `LARP_LOG_DEBUG=1`: a plain release build logs debug lines too (the
+/// periodic reports: the card's clock, memory, copies), for measuring a
+/// run without a diagnostics build; `LARP_LOG` still filters them.
+fn debug_asked() -> bool {
+    std::env::var("LARP_LOG_DEBUG").is_ok_and(|v| v == "1")
+}
+
 pub fn init() {
+    let debug = debug_asked();
+    let cap = if debug && CAP < LevelFilter::DEBUG { LevelFilter::DEBUG } else { CAP };
+    let default = if debug && !cfg!(feature = "diagnostics") { "info,larp=debug" } else { DEFAULT };
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+        .unwrap_or_else(|| EnvFilter::new(default));
     let _ = tracing_subscriber::registry()
-        .with(CAP)
+        .with(cap)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()

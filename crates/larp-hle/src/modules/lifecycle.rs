@@ -7,25 +7,84 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::thread::ThreadId;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR, w};
+use windows_sys::core::{PCSTR, PCWSTR};
 
 use crate::{HleModule, hle_export};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
-/// Registration id, routine and context of each suspend routine.
-static ROUTINES: Mutex<Vec<(usize, Routine, usize)>> = Mutex::new(Vec::new());
+// Constrained-before-quiesced delivery (ported). A desktop host
+// does not deliver the constrained notification on a title window close.
+type Registration = (usize, Routine, usize);
+struct Subscribers {
+    entries: Vec<Registration>,
+    running: Vec<(usize, ThreadId)>,
+}
+struct Notifications {
+    subscribers: Mutex<Subscribers>,
+    done: Condvar,
+}
+impl Notifications {
+    const fn new() -> Self {
+        Self { subscribers: Mutex::new(Subscribers { entries: Vec::new(), running: Vec::new() }), done: Condvar::new() }
+    }
 
-fn routines() -> MutexGuard<'static, Vec<(usize, Routine, usize)>> {
-    ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
+    fn register(&self, routine: Option<Routine>, context: *mut c_void, out: *mut usize) -> u32 {
+        let Some(routine) = routine else { return ERROR_INVALID_PARAMETER };
+        if out.is_null() { return ERROR_INVALID_PARAMETER; }
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the title provides room for its token; publish it before the callback can run.
+        unsafe { out.write(id) };
+        state.entries.push((id, routine, context as usize));
+        0
+    }
+
+    fn unregister(&self, id: usize) {
+        let me = std::thread::current().id();
+        let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.retain(|entry| entry.0 != id);
+        while state.running.iter().any(|t| t.0 == id && t.1 != me) {
+            state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn notify(&self) {
+        let ids: Vec<_> = self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().map(|e| e.0).collect();
+        let me = std::thread::current().id();
+        for id in ids {
+            let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, routine, context)) = state.entries.iter().find(|e| e.0 == id).copied() else { continue };
+            state.running.push((id, me));
+            drop(state);
+            routine(1, context as *mut c_void);
+            let mut state = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = state.running.iter().rposition(|v| *v == (id, me)) { state.running.swap_remove(i); }
+            drop(state);
+            self.done.notify_all();
+        }
+    }
+}
+
+static CONSTRAINED: Notifications = Notifications::new();
+static ROUTINES: Notifications = Notifications::new();
+
+fn constrain_then_suspend(constrained: &Notifications, suspend: &Notifications) {
+    constrained.notify();
+    suspend.notify();
 }
 
 /// How long the console lets suspend routines run before it ends the title.
@@ -38,26 +97,43 @@ pub extern "system" fn RegisterAppStateChangeNotification(
     context: *mut c_void,
     registration: *mut usize,
 ) -> u32 {
-    let Some(routine) = routine else {
-        return ERROR_INVALID_PARAMETER;
-    };
-    if registration.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    routines().push((id, routine, context as usize));
-    // SAFETY: checked non-null; the title passes room for its registration.
-    unsafe { registration.write(id) };
-    0
+    ROUTINES.register(routine, context, registration)
 }
 
 pub extern "system" fn UnregisterAppStateChangeNotification(registration: usize) {
-    routines().retain(|&(id, ..)| id != registration);
+    ROUTINES.unregister(registration);
 }
 
-/// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+pub extern "system" fn RegisterAppConstrainedChangeNotification(
+    routine: Option<Routine>, context: *mut c_void, registration: *mut usize,
+) -> u32 {
+    CONSTRAINED.register(routine, context, registration)
+}
+
+pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: usize) {
+    CONSTRAINED.unregister(registration);
+}
+
+/// The window procedure each subclassed title window had before ours, keyed by
+/// `hwnd as usize`. Kept in process-local storage rather than a Win32 window
+/// property (`SetPropW`), because `SetPropW` allocates a global atom and fails
+/// when the session's global atom table is exhausted, which hung the first
+/// frame (upstream #2322, issue #2155).
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A top-level window without a sizing border or maximize button (swizz):
+/// the mouse, free on the title's menus, caught the border of a window
+/// smaller than the screen and resized it, and the window thread then spent
+/// a second or more in Windows' frame code while the frame waited
+/// (`LARP_WINDOW_RESIZE=1` keeps the border).
+fn fixed_size(parent: HWND, style: u32) -> u32 {
+    let keep = std::env::var("LARP_WINDOW_RESIZE").is_ok_and(|v| v.trim() == "1");
+    if !parent.is_null() || keep || style & wm::WS_CHILD != 0 {
+        return style;
+    }
+    style & !(wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX)
+}
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -74,6 +150,7 @@ pub extern "system" fn CreateWindowExW(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let style = fixed_size(parent, style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -100,6 +177,7 @@ pub extern "system" fn CreateWindowExA(
     param: *const c_void,
 ) -> HWND {
     let (x, y, width, height) = fit(parent, x, y, width, height);
+    let style = fixed_size(parent, style);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -153,16 +231,114 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    // recorded before ours is installed, so every forwarded message reaches it.
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let previous = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if previous == 0 || previous == ours {
+            return;
+        }
+        TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).insert(hwnd as usize, previous);
+        SetLastError(0);
+        let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
+        if replaced == 0 && GetLastError() != 0 {
+            TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(hwnd as usize));
+            tracing::warn!(
+                hwnd = hwnd as usize,
+                error = %std::io::Error::last_os_error(),
+                "title window: failed to install window procedure; leaving original intact"
+            );
+            return;
+        }
+        if replaced != 0 && replaced != previous && replaced != ours {
+            TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).insert(hwnd as usize, replaced);
+        }
+    }
+    detach_ime(hwnd);
+}
+
+/// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
+/// Sogou, etc.) never pop up candidate boxes or intercept WASD/Shift keys
+/// during gameplay. Opt out with `LARP_IME_DETACH=0`.
+fn detach_ime(hwnd: HWND) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        std::env::var("LARP_IME_DETACH").ok().as_deref().map(str::trim) != Some("0")
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
+    // HIMC with flags=0 detaches the IME only from this window.
+    unsafe {
+        let _ = ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0);
     }
 }
 
 extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // The window log (swizz, for the freezes where the window seemed to
+    // change size): a change of the window's size or place, of its monitor's
+    // DPI or mode, of its being active, and any message whose handling took
+    // 100 ms or more, with the time it took. `LARP_WINDOW_LOG=0` off.
+    let started = std::time::Instant::now();
+    let result = window_proc_inner(hwnd, message, wparam, lparam);
+    if window_log() {
+        note_window(hwnd, message, wparam, lparam, started.elapsed());
+    }
+    result
+}
+
+fn window_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WINDOW_LOG").map_or(true, |v| v.trim() != "0"))
+}
+
+fn note_window(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, took: Duration) {
+    let ms = took.as_secs_f64() * 1000.0;
+    match message {
+        wm::WM_WINDOWPOSCHANGED if lparam != 0 => {
+            // SAFETY: the system passes a WINDOWPOS with this message.
+            let p = unsafe { &*(lparam as *const wm::WINDOWPOS) };
+            if p.flags & (wm::SWP_NOSIZE | wm::SWP_NOMOVE) != (wm::SWP_NOSIZE | wm::SWP_NOMOVE) {
+                let mut client = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: a window of this thread.
+                unsafe { wm::GetClientRect(hwnd, &mut client) };
+                tracing::info!(
+                    x = p.x,
+                    y = p.y,
+                    width = p.cx,
+                    height = p.cy,
+                    client = ?(client.right - client.left, client.bottom - client.top),
+                    flags = format_args!("{:#x}", p.flags),
+                    ms = format_args!("{ms:.1}"),
+                    "window: moved or resized"
+                );
+            }
+        }
+        wm::WM_DPICHANGED => tracing::info!(dpi = wparam & 0xFFFF, ms = format_args!("{ms:.1}"), "window: its monitor's DPI changed"),
+        wm::WM_DISPLAYCHANGE => tracing::info!(
+            width = lparam & 0xFFFF,
+            height = (lparam >> 16) & 0xFFFF,
+            ms = format_args!("{ms:.1}"),
+            "window: the display mode changed"
+        ),
+        wm::WM_ACTIVATEAPP => tracing::info!(active = wparam != 0, ms = format_args!("{ms:.1}"), "window: the game became active or inactive"),
+        _ if ms >= 100.0 => tracing::warn!(message = format_args!("{message:#x}"), ms = format_args!("{ms:.1}"), "window: a message took long to handle"),
+        _ => {}
+    }
+}
+
+fn window_proc_inner(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
@@ -186,6 +362,9 @@ extern "system" fn window_proc(
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
+    if message == wm::WM_SETFOCUS {
+        detach_ime(hwnd);
+    }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
@@ -193,14 +372,24 @@ extern "system" fn window_proc(
     if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
         return handled;
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
-    unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
+    let title = {
+        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            procs.remove(&(hwnd as usize))
+        } else {
+            procs.get(&(hwnd as usize)).copied()
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    };
+    // SAFETY: the procedure (or call-proc token) `hook` saved, called the way
+    // the system would; without one, the default procedure.
+    unsafe {
+        match title.filter(|&p| p != 0) {
+            Some(proc) => {
+                let proc = std::mem::transmute::<isize, wm::WNDPROC>(proc);
+                wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+            }
+            None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
+        }
     }
 }
 
@@ -211,8 +400,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let suspend = routines().clone();
-    tracing::info!(routines = suspend.len(), "title: suspending ({why})");
+    tracing::info!("title: constraining then suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -230,9 +418,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     std::thread::spawn(move || {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
-        for (_, routine, context) in suspend {
-            routine(1, context as *mut c_void);
-        }
+        constrain_then_suspend(&CONSTRAINED, &ROUTINES);
         finish("suspended");
     });
     std::thread::spawn(move || {
@@ -298,6 +484,10 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // The end-of-run summary lines (TerminateProcess runs no exit functions; cnf-extras).
+    let _ = std::panic::catch_unwind(crate::hookguard::exit_summary);
+    // Release any stiff DualSense triggers and stop pad rumble before terminating.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -314,8 +504,39 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(RegisterAppStateChangeNotification),
             hle_export!(UnregisterAppStateChangeNotification),
+            hle_export!(RegisterAppConstrainedChangeNotification),
+            hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod suspend_tests {
+    use super::*;
+
+    #[test]
+    fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
+        struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
+        extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
+            // SAFETY: these callbacks run on this test's thread while the state lives.
+            let s = unsafe { &*ctx.cast::<State>() };
+            s.calls.lock().unwrap().push(flag);
+            s.suspend.unregister(s.cancel);
+        }
+        extern "system" fn save(flag: u8, ctx: *mut c_void) {
+            // SAFETY: same caller-owned test context as `prepare`.
+            unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
+        }
+        let mut s = State { suspend: Notifications::new(), cancel: 0, calls: Default::default() };
+        let ctx = std::ptr::from_mut(&mut s).cast();
+        let constrained = Notifications::new();
+        let mut id = 0;
+        assert_eq!(constrained.register(Some(prepare), ctx, &mut id), 0);
+        assert_eq!(s.suspend.register(Some(save), ctx, &mut s.cancel), 0);
+        assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
+        constrain_then_suspend(&constrained, &s.suspend);
+        assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
     }
 }

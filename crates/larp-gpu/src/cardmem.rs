@@ -46,6 +46,11 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+/// `LARP_PLACE_LINE` (cnf-extras; report, off when unset): the reasons a copy
+/// stays in the PC's memory, which its copy paths in `crate::shadow` note.
+#[allow(dead_code)] // report hooks on paths this tree has not wired
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,8 +99,11 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
-/// is lower. Call before the title runs.
+/// is lower. Call before the title runs. `LARP_PRETEND_GPU=pascal` holds it
+/// to an 11 GB card's (`crate::hostcaps`).
 pub fn ask(budget: Option<u64>) {
+    let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
+    let budget = budget.into_iter().chain(pascal).min();
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
@@ -171,7 +179,30 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let (figures, heaps) = (l.figures, l.heaps);
+    drop(l);
+    crate::texheap::keep_spares(spare_blocks(figures));
+    (figures, heaps)
+}
+
+/// Empty heaps each of the streamed textures' pools keeps while the use is
+/// at or under the target: 64 of them, 4 GiB of a pool.
+pub(crate) const SPARES_ROOM: usize = 64;
+/// The same while the use is over the target, or the system reports no
+/// figures.
+pub(crate) const SPARES_TIGHT: usize = 2;
+
+/// How many empty heaps each of the streamed textures' pools keeps, by the
+/// card's memory: [`SPARES_ROOM`] with the use at or under the target (the
+/// kept heaps are in the use, so they go as soon as it passes), else
+/// [`SPARES_TIGHT`]. Said to the allocator at each look (`crate::texheap`
+/// `keep_spares`), the one place the layer reads the use against the
+/// target once a frame.
+pub(crate) fn spare_blocks(figures: Option<Figures>) -> usize {
+    match figures {
+        Some(f) if f.used <= f.target() => SPARES_ROOM,
+        _ => SPARES_TIGHT,
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -241,11 +272,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    // One step (larp-amd PR 727, TibixDev): a look and then an add let two
+    // threads both pass with only room for one.
+    let most = (f.budget / 10 * 8).saturating_sub(f.used);
+    PLACED_SINCE
+        .fetch_update(Relaxed, Relaxed, |placed| placed.checked_add(bytes).filter(|&after| after <= most))
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -272,11 +304,17 @@ pub(crate) fn share_pool() -> bool {
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// size: a card of 10 GB has about 9.) 9.5 GiB (fork-nn 8dbf8b5): a card
+/// whose budget is just under 10 GiB has room for its own copies.
+const SHARE_UNDER: u64 = 19 << 29;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// [`PLACED_SINCE`] now (`placeline`).
+pub(crate) fn placed_since() -> u64 {
+    PLACED_SINCE.load(Relaxed)
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -324,9 +362,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, spare]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {spare} of them empty and kept, {} MB in heaps of one texture",
             mb(crate::texheap::BLOCK),
             mb(all.saturating_sub(pooled))
         )
@@ -351,4 +389,54 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Figures, SPARES_ROOM, SPARES_TIGHT, spare_blocks};
+
+    const GB: u64 = 1 << 30;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn heaps_are_kept_while_the_use_is_under_the_target() {
+        let f = figures(16 * GB, 8 * GB);
+        assert!(8 * GB < f.unwrap().target());
+        assert_eq!(spare_blocks(f), SPARES_ROOM);
+    }
+
+    #[test]
+    fn heaps_are_kept_with_the_use_at_the_target() {
+        let target = figures(16 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_ROOM);
+    }
+
+    #[test]
+    fn few_heaps_are_kept_once_the_use_passes_the_target() {
+        let target = figures(16 * GB, 0).unwrap().target();
+        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn the_count_drops_when_the_use_rises_and_returns_when_it_falls() {
+        let counts = [8 * GB, 15 * GB + GB / 2, 9 * GB].map(|used| spare_blocks(figures(16 * GB, used)));
+        assert_eq!(counts, [SPARES_ROOM, SPARES_TIGHT, SPARES_ROOM]);
+    }
+
+    #[test]
+    fn few_heaps_are_kept_with_no_figures() {
+        assert_eq!(spare_blocks(None), SPARES_TIGHT);
+    }
+
+    #[test]
+    fn a_small_card_follows_its_own_target() {
+        let f = figures(4 * GB, 3 * GB);
+        assert!(3 * GB < f.unwrap().target());
+        assert_eq!(spare_blocks(f), SPARES_ROOM);
+        assert_eq!(spare_blocks(figures(4 * GB, 4 * GB - (200 << 20))), SPARES_TIGHT);
+    }
 }

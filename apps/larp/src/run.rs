@@ -24,7 +24,8 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match larp_game::identify(&hash) {
+    let build = larp_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -40,7 +41,12 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And from a stall watcher while a wait of ours is open
+        // (`LARP_FEED_ON_STALL=report|1`; unset: nothing).
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
+    quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -98,6 +104,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when LARP_SKIP_BINK / LARP_SKIP_INTRO ask for
+    // it (bound as before otherwise; gamingwithhomie's larp 1.1.8).
+    let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -119,12 +128,48 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad):
+    // enabled automatically when a PlayStation pad is connected or LARP_PROMPTS=playstation
+    // (LARP_PROMPTS=xbox or keys keeps them off; `larp_hle::prompts::Choice`).
+    let mut playstation_prompts = false;
+    {
+        let want_ps = match larp_hle::prompts::choice() {
+            larp_hle::prompts::Choice::PlayStation => true,
+            larp_hle::prompts::Choice::Xbox | larp_hle::prompts::Choice::Keys => false,
+            larp_hle::prompts::Choice::Auto => larp_hle::modules::gameinput::playstation_pad_present(),
+        };
+        if want_ps && let Some(b) = build {
+            match unsafe {
+                larp_game::prompts::hook::install(&image, b.key_prompts, larp_game::prompts::Style::PlayStation)
+            } {
+                Ok(()) => {
+                    playstation_prompts = true;
+                    println!("prompts        PlayStation symbols: hook placed")
+                }
+                Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
+            }
+        }
+        larp_hle::modules::gameinput::install_dualsense_triggers();
+    }
+    // Release DualSense adaptive triggers and stop pad rumble if `run`
+    // returns normally or unwinds after startup (larp 1.2.0).
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // Panics in hook bodies caught and counted (`LARP_HOOK_CATCH=report|1`);
+    // its counters, and the record-set guard's, in every crash report.
+    larp_hle::hookguard::start();
+    larp_loader::crash_lines_from(larp_hle::hookguard::crash_lines);
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -135,25 +180,38 @@ pub fn run(
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
-    crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
-    larp_hle::vehicle::install(&hash, image.base(), larp_hle::modules::gameinput::keyboard_driving_wanted());
-    crate::ultrawide::install(&hash, image.base());
+    // The driving camera's auto-centre (LARP_VEHICLE_AUTO_CENTER; from Gimzzy-Larp 2.0.0).
+    // SAFETY: the mapped title image, and no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    larp_hle::prompts::install_for(&hash, image.base(), playstation_prompts);
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // The host card and what the layer does on it (`larp_gpu::vendor`); the upscaler's checks make the device anyway.
+    if let Some(line) = larp_hle::vendor::line() {
+        println!("gpu            {line}");
+    }
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::first_person(&hash, image.base());
+    // The title's 16-bit range allocator: its slot ensure under the allocator's lock (VIctory PR #466).
+    crate::hooks::range_allocator(&hash, image.base());
+    if matches!(console, Console::SeriesX) {
+        crate::display_mode::install(&hash, image.base(), larp_hle::settings::output_size());
+    }
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -162,6 +220,24 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // No vignette when aiming or moving fast, no lens flare (LARP_NO_AIM_VIGNETTE, LARP_NO_LENS_FLARE).
+    crate::effects::install(image.base(), image.info().size_of_image as usize);
+    crate::weather::install(image.base(), image.info().size_of_image as usize);
+    // The dynamic weather and season fix (sov87; LARP_WEATHER_FIX=0 off,
+    // left out with LARP_WEATHER=classic).
+    crate::weather_dynamic::install(&hash, image.base());
+    // Last of the hooks in the title's code, so that its byte checks see
+    // what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`; unset: nothing is changed). Only for
+    // the build the hook tables know; every byte relied on is compared
+    // first and nothing is placed on a difference.
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image is mapped at its base, `size` bytes, and no
+        // title code runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -173,12 +249,34 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The screen stays on while the title runs: a pad's input reaches the
+    // title through GameInput, which the system's own activity timer never
+    // counts, so the power plan's display timeout would turn the picture off
+    // with the pad in hand; the title asks for a deferral only now and then
+    // (`modules::display`). Held until the title's main thread ends
+    // (`LARP_KEEP_AWAKE=0`: the power plan's own timeout). From Darner.
+    let _awake = if larp_hle::awake::asked() {
+        match larp_hle::awake::hold() {
+            Some(held) => {
+                println!("display        the screen stays on while the title runs");
+                Some(held)
+            }
+            None => {
+                println!("display        the screen could not be held on: the power plan's timeouts apply");
+                None
+            }
+        }
+    } else {
+        println!("display        the power plan's own screen timeout (LARP_KEEP_AWAKE=0)");
+        None
+    };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    larp_hle::hookguard::exit_summary();
     Ok(())
 }
 
@@ -348,6 +446,8 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too.
+                let resolver = larp_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
@@ -418,5 +518,35 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+/// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); larp
+/// feeds the heartbeat while a draw waits for its pipeline, but a stall
+/// elsewhere (stream-in, a long driver call) still trips it. In
+/// an NVIDIA fork's every run on an RTX 5060 Laptop that ended at
+/// `+0x23cf683` had stood 30 s with its frames stopped first. The flag is
+/// set again every half second, as the title may clear it while it starts.
+/// Off by default: with it a real hang stays a hang instead of ending.
+fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
+    if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    let Some(flag) = larp_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone");
+        return;
+    };
+    eprintln!("LARP_TITLE_WATCHDOG=0: the title's 30 s watchdog is told to quit");
+    let started = std::thread::Builder::new().name("larp-watchdog-off".to_owned()).spawn(move || loop {
+        // SAFETY: a byte of the image's writable data (the flag the
+        // watchdog reads), found by `watchdog_quit_flag`.
+        let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+        byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+    if let Err(error) = started {
+        eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
     }
 }

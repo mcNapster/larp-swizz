@@ -27,10 +27,16 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+/// The 1024-point real transform the convolution runs on (upstream larp #1824).
+mod fft;
+/// Frames in one block, as `fft` names it.
+const BLOCK_SIZE: usize = conv::BLOCK;
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -56,102 +62,76 @@ pub struct StreamDesc {
     ir: *const f32,
 }
 
-/// The status block a stream's owner polls.
+/// The status block a stream's owner polls from other threads: atomics, so
+/// a poll never races a submission (DropItLikeItsHot fba29a4a9).
 #[repr(C)]
 pub struct Status {
-    submitted: u32,
-    completed: u32,
-    reserved: u32,
-    result: HRESULT,
+    submitted: AtomicU32,
+    completed: AtomicU32,
+    reserved: AtomicU32,
+    result: AtomicI32,
+}
+
+const _: () = {
+    assert!(size_of::<Status>() == 16);
+    assert!(align_of::<Status>() == 4);
+    assert!(std::mem::offset_of!(Status, submitted) == 0);
+    assert!(std::mem::offset_of!(Status, completed) == 4);
+    assert!(std::mem::offset_of!(Status, result) == 12);
+};
+
+/// What a submission changes, one at a time.
+struct Submit {
+    /// The last ticket handed out.
+    last: u32,
+    /// A mono convolution of 1024-frame blocks, computed here ([`conv`]);
+    /// `None` for every other stream, whose output is silence.
+    conv: Option<conv::Convolver>,
 }
 
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
+    /// Submissions of one stream from several threads take turns: tickets
+    /// go up one by one, the convolution's state is never raced, and each
+    /// output is whole before `completed` says so.
+    submit: Mutex<Submit>,
     status: Box<Status>,
-    /// A mono convolution of 1024-frame blocks, computed here ([`conv`]);
-    /// `None` for every other stream, whose output is silence.
-    conv: Option<conv::Convolver>,
 }
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
 /// frequency-domain impulse response.
 pub mod conv {
-    use std::sync::OnceLock;
+    //! The convolution itself: partitioned overlap-save, the input's 2048-point
+    //! transform made as a 1024-point complex transform of the real samples with
+    //! a real-to-complex unpack, and back the same way (upstream larp #1824,
+    //! ExzoTikStyle, `dsp/fft.rs` as it is there). About 2 to 4 times cheaper a
+    //! block than the plain 2048-point complex transforms it replaces, which ran
+    //! on the title's time-critical mixer thread. The old engine stays in the
+    //! tests as the reference it is checked against.
+
+    use super::fft::{
+        CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan, fft1024,
+        pack_zero_padded_input, r2c_unpack,
+    };
 
     /// Frames in one block.
     pub const BLOCK: usize = 1024;
-    /// The transform's size, and the floats in one impulse response
-    /// partition (bins 0..1024, interleaved re/im).
+    /// The floats in one impulse response partition (bins 0..1024, interleaved re/im).
     const N: usize = 2 * BLOCK;
     /// The first word of a trailing partition that is not response.
     const MARKER: u32 = 0xFFFF_ACE1;
 
-    type C = (f32, f32);
-
-    struct Fft {
-        /// `(cos, sin)` of 2πk/N for k in 0..N/2.
-        twiddles: Vec<C>,
-        reversed: Vec<u32>,
-    }
-
-    fn fft() -> &'static Fft {
-        static FFT: OnceLock<Fft> = OnceLock::new();
-        FFT.get_or_init(|| {
-            let bits = N.trailing_zeros();
-            Fft {
-                twiddles: (0..N / 2)
-                    .map(|k| {
-                        let a = 2.0 * std::f64::consts::PI * k as f64 / N as f64;
-                        (a.cos() as f32, a.sin() as f32)
-                    })
-                    .collect(),
-                reversed: (0..N as u32).map(|i| i.reverse_bits() >> (32 - bits)).collect(),
-            }
-        })
-    }
-
-    impl Fft {
-        /// In place, unnormalized: forward with e^(-2πi kn/N), inverse
-        /// with e^(+2πi kn/N).
-        fn run(&self, buf: &mut [C], inverse: bool) {
-            for i in 0..N {
-                let j = self.reversed[i] as usize;
-                if i < j {
-                    buf.swap(i, j);
-                }
-            }
-            let mut len = 2;
-            while len <= N {
-                let half = len / 2;
-                let step = N / len;
-                for start in (0..N).step_by(len) {
-                    for j in 0..half {
-                        let (c, s) = self.twiddles[j * step];
-                        let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
-                        let (br, bi) = buf[start + j + half];
-                        let t = (br * wr - bi * wi, br * wi + bi * wr);
-                        let a = buf[start + j];
-                        buf[start + j] = (a.0 + t.0, a.1 + t.1);
-                        buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
-                    }
-                }
-                len *= 2;
-            }
-        }
-    }
+    const _: () = assert!(N == FFT_SIZE && BLOCK == HALF_BINS);
 
     pub struct Convolver {
-        /// The response's partitions, `N` floats each.
-        ir: Vec<f32>,
-        /// The last `partitions` input spectra (bins 0..1024, interleaved),
-        /// the newest at `pos`.
-        ring: Vec<f32>,
+        /// The response's partitions as spectra.
+        ir: Vec<Spectrum>,
+        /// The last `ir.len()` input spectra, the newest at `pos`.
+        ring: Vec<Spectrum>,
         pos: usize,
-        partitions: usize,
-        work: Vec<C>,
-        acc: Vec<C>,
+        work: Box<Spectrum>,
     }
 
     impl Convolver {
@@ -162,60 +142,238 @@ pub mod conv {
             if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
                 partitions -= 1;
             }
-            (partitions > 0).then(|| Self {
-                ir: ir[..partitions * N].to_vec(),
-                ring: vec![0.0; partitions * N],
-                pos: 0,
-                partitions,
-                work: vec![(0.0, 0.0); N],
-                acc: vec![(0.0, 0.0); BLOCK],
-            })
+            if partitions == 0 {
+                return None;
+            }
+            let ir = (0..partitions)
+                .map(|p| {
+                    let part = &ir[p * N..][..N];
+                    let mut s = Spectrum::ZERO;
+                    for b in 0..HALF_BINS {
+                        s.re[b] = part[2 * b];
+                        s.im[b] = part[2 * b + 1];
+                    }
+                    s
+                })
+                .collect();
+            Some(Self { ir, ring: vec![Spectrum::ZERO; partitions], pos: 0, work: Box::new(Spectrum::ZERO) })
         }
 
         /// One block: `output` is the convolution's newest 1024 samples,
         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
-            let fft = fft();
-            let work = &mut self.work;
-            for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
-                *w = (x, 0.0);
-            }
-            work[BLOCK..].fill((0.0, 0.0));
-            fft.run(work, false);
-            let slot = &mut self.ring[self.pos * N..][..N];
-            for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
-                slot[2 * b] = re;
-                slot[2 * b + 1] = im;
-            }
+            let plan = fft_plan();
+            let n = self.ir.len();
+            let head = self.pos;
+            pack_zero_padded_input(input, &mut self.work, plan);
+            fft1024::<false, true>(&mut self.work, plan);
+            r2c_unpack(&self.work, &mut self.ring[head], plan);
 
-            self.acc.fill((0.0, 0.0));
-            for k in 0..self.partitions {
-                let t = (self.pos + self.partitions - k) % self.partitions;
-                let x = &self.ring[t * N..][..N];
-                let h = &self.ir[k * N..][..N];
-                for (b, acc) in self.acc.iter_mut().enumerate() {
-                    let (xr, xi) = (x[2 * b], x[2 * b + 1]);
-                    let (hr, hi) = (h[2 * b], h[2 * b + 1]);
-                    acc.0 += xr * hr - xi * hi;
-                    acc.1 += xr * hi + xi * hr;
+            {
+                let (x, h) = (&self.ring[head], &self.ir[0]);
+                for b in 0..HALF_BINS {
+                    self.work.re[b] = x.re[b] * h.re[b] - x.im[b] * h.im[b];
+                    self.work.im[b] = x.re[b] * h.im[b] + x.im[b] * h.re[b];
                 }
             }
-
-            work[..BLOCK].copy_from_slice(&self.acc);
-            work[BLOCK] = (0.0, 0.0);
-            for b in 1..BLOCK {
-                let (re, im) = self.acc[b];
-                work[N - b] = (re, -im);
+            for k in 1..n {
+                let x = &self.ring[if head >= k { head - k } else { head + n - k }];
+                let h = &self.ir[k];
+                for b in 0..HALF_BINS {
+                    self.work.re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
+                    self.work.im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+                }
             }
-            fft.run(work, true);
+            self.pos = if head + 1 == n { 0 } else { head + 1 };
 
-            let scale = 2.0 / N as f32;
+            c2r_pack(&mut self.work, plan);
+            bit_reverse_swap(&mut self.work, plan);
+            fft1024::<true, false>(&mut self.work, plan);
+
             let [g0, g1] = gains;
-            for (i, out) in output[..BLOCK].iter_mut().enumerate() {
-                let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
-                *out = work[BLOCK + i].0 * scale * g;
+            let step = (g1 - g0) / BLOCK as f32;
+            for j in 0..CFFT_HALF {
+                let (i0, i1) = (2 * j, 2 * j + 1);
+                output[i0] = self.work.re[CFFT_HALF + j] * IFFT_SCALE * (g0 + step * i0 as f32);
+                output[i1] = self.work.im[CFFT_HALF + j] * IFFT_SCALE * (g0 + step * i1 as f32);
             }
-            self.pos = (self.pos + 1) % self.partitions;
+        }
+    }
+
+    /// The engine this replaced (2048-point complex transforms), as the
+    /// reference for the tests.
+    #[cfg(test)]
+    pub(super) mod reference {
+
+            use std::sync::OnceLock;
+            use super::{BLOCK, N, MARKER};
+
+
+        type C = (f32, f32);
+
+        struct Fft {
+            /// `(cos, sin)` of 2πk/N for k in 0..N/2.
+            twiddles: Vec<C>,
+            reversed: Vec<u32>,
+        }
+
+        fn fft() -> &'static Fft {
+            static FFT: OnceLock<Fft> = OnceLock::new();
+            FFT.get_or_init(|| {
+                let bits = N.trailing_zeros();
+                Fft {
+                    twiddles: (0..N / 2)
+                        .map(|k| {
+                            let a = 2.0 * std::f64::consts::PI * k as f64 / N as f64;
+                            (a.cos() as f32, a.sin() as f32)
+                        })
+                        .collect(),
+                    reversed: (0..N as u32).map(|i| i.reverse_bits() >> (32 - bits)).collect(),
+                }
+            })
+        }
+
+        impl Fft {
+            /// In place, unnormalized: forward with e^(-2πi kn/N), inverse
+            /// with e^(+2πi kn/N).
+            fn run(&self, buf: &mut [C], inverse: bool) {
+                for i in 0..N {
+                    let j = self.reversed[i] as usize;
+                    if i < j {
+                        buf.swap(i, j);
+                    }
+                }
+                let mut len = 2;
+                while len <= N {
+                    let half = len / 2;
+                    let step = N / len;
+                    for start in (0..N).step_by(len) {
+                        for j in 0..half {
+                            let (c, s) = self.twiddles[j * step];
+                            let (wr, wi) = if inverse { (c, s) } else { (c, -s) };
+                            let (br, bi) = buf[start + j + half];
+                            let t = (br * wr - bi * wi, br * wi + bi * wr);
+                            let a = buf[start + j];
+                            buf[start + j] = (a.0 + t.0, a.1 + t.1);
+                            buf[start + j + half] = (a.0 - t.0, a.1 - t.1);
+                        }
+                    }
+                    len *= 2;
+                }
+            }
+        }
+
+        pub struct Convolver {
+            /// The response's partitions, `N` floats each.
+            ir: Vec<f32>,
+            /// The last `partitions` input spectra (bins 0..1024, interleaved),
+            /// the newest at `pos`.
+            ring: Vec<f32>,
+            pos: usize,
+            partitions: usize,
+            work: Vec<C>,
+            acc: Vec<C>,
+        }
+
+        impl Convolver {
+            /// From the title's impulse response; `None` if it holds no whole
+            /// partition of response.
+            pub fn new(ir: &[f32]) -> Option<Self> {
+                let mut partitions = ir.len() / N;
+                if partitions > 0 && ir[(partitions - 1) * N].to_bits() == MARKER {
+                    partitions -= 1;
+                }
+                (partitions > 0).then(|| Self {
+                    ir: ir[..partitions * N].to_vec(),
+                    ring: vec![0.0; partitions * N],
+                    pos: 0,
+                    partitions,
+                    work: vec![(0.0, 0.0); N],
+                    acc: vec![(0.0, 0.0); BLOCK],
+                })
+            }
+
+            /// One block: `output` is the convolution's newest 1024 samples,
+            /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
+            pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+                let fft = fft();
+                let work = &mut self.work;
+                for (w, &x) in work[..BLOCK].iter_mut().zip(input) {
+                    *w = (x, 0.0);
+                }
+                work[BLOCK..].fill((0.0, 0.0));
+                fft.run(work, false);
+                let slot = &mut self.ring[self.pos * N..][..N];
+                for (b, &(re, im)) in work[..BLOCK].iter().enumerate() {
+                    slot[2 * b] = re;
+                    slot[2 * b + 1] = im;
+                }
+
+                self.acc.fill((0.0, 0.0));
+                for k in 0..self.partitions {
+                    let t = (self.pos + self.partitions - k) % self.partitions;
+                    let x = &self.ring[t * N..][..N];
+                    let h = &self.ir[k * N..][..N];
+                    for (b, acc) in self.acc.iter_mut().enumerate() {
+                        let (xr, xi) = (x[2 * b], x[2 * b + 1]);
+                        let (hr, hi) = (h[2 * b], h[2 * b + 1]);
+                        acc.0 += xr * hr - xi * hi;
+                        acc.1 += xr * hi + xi * hr;
+                    }
+                }
+
+                work[..BLOCK].copy_from_slice(&self.acc);
+                work[BLOCK] = (0.0, 0.0);
+                for b in 1..BLOCK {
+                    let (re, im) = self.acc[b];
+                    work[N - b] = (re, -im);
+                }
+                fft.run(work, true);
+
+                let scale = 2.0 / N as f32;
+                let [g0, g1] = gains;
+                for (i, out) in output[..BLOCK].iter_mut().enumerate() {
+                    let g = g0 + (g1 - g0) * i as f32 / BLOCK as f32;
+                    *out = work[BLOCK + i].0 * scale * g;
+                }
+                self.pos = (self.pos + 1) % self.partitions;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn noise(state: &mut u64) -> f32 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((*state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+
+        /// The new engine gives the old one's samples, block after block, for
+        /// responses of 1 to 40 partitions (and one ending in the marker).
+        #[test]
+        fn matches_the_engine_it_replaced() {
+            for partitions in [1usize, 2, 3, 7, 40] {
+                let mut seed = 0x5eed + partitions as u64;
+                let mut ir: Vec<f32> = (0..partitions * N).map(|_| noise(&mut seed) * 0.05).collect();
+                if partitions == 7 {
+                    ir.extend(std::iter::repeat_n(0.0, N));
+                    ir[6 * N + N] = f32::from_bits(MARKER);
+                }
+                let mut new = Convolver::new(&ir).unwrap();
+                let mut old = reference::Convolver::new(&ir).unwrap();
+                for block in 0..(partitions + 3) {
+                    let input: [f32; BLOCK] = std::array::from_fn(|_| noise(&mut seed));
+                    let gains = [0.5 + block as f32 * 0.1, 0.7];
+                    let (mut a, mut b) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+                    new.process(&input, gains, &mut a);
+                    old.process(&input, gains, &mut b);
+                    let peak = b.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-3);
+                    let worst = a.iter().zip(&b).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+                    assert!(worst / peak < 1e-4, "partitions {partitions} block {block}: {worst} of {peak}");
+                }
+            }
         }
     }
 }
@@ -320,7 +478,8 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
+    // `LARP_AUDIO_REVERB=0`: the convolutions are wet only, so silence takes the reverb out.
+    let conv = if super::audio::reverb() && kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
         let (ir, ir_floats) = (desc.ir, desc.ir_floats);
         // SAFETY: the title's impulse response, `ir_floats` floats, read
         // (copied) here at activation as the hardware takes it.
@@ -332,20 +491,22 @@ pub extern "system" fn XDspActivate(
     };
     let new = Box::new(Stream {
         dsp,
-        conv,
         frames: desc.frames,
         channels: desc.channels,
+        submit: Mutex::new(Submit { last: 0, conv }),
         status: Box::new(Status {
-            submitted: 0,
-            completed: 0,
-            reserved: 0,
-            result: S_OK,
+            submitted: AtomicU32::new(0),
+            completed: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            result: AtomicI32::new(S_OK),
         }),
     });
-    // SAFETY: checked non-null.
+    let raw = Box::into_raw(new);
+    // SAFETY: checked non-null; `raw` lives until `XDspDeactivate`, and the
+    // status pointer is taken after the box gave up ownership.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(std::ptr::from_ref(&*(*raw).status));
+        stream.write(raw);
     }
     S_OK
 }
@@ -372,10 +533,15 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
+    // SAFETY: a stream from `XDspActivate`, the title's command; shared, as
+    // other threads poll its status.
+    let (stream, command) = unsafe { (&*stream, &*command) };
+    let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
+    let next = submit.last.wrapping_add(1);
+    submit.last = next;
+    stream.status.submitted.store(next, Ordering::Release);
     if !command.output.is_null() {
-        if let (Some(c), false) = (stream.conv.as_mut(), command.input.is_null()) {
+        if let (Some(c), false) = (submit.conv.as_mut(), command.input.is_null()) {
             // SAFETY: the title's input and output buffers each hold one
             // block of the stream (1024 mono frames) and are apart.
             let (input, output) = unsafe {
@@ -391,16 +557,10 @@ pub extern "system" fn XDspSubmitCommand(
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
-    // The output is written before the status says the command completed.
-    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
-    // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    stream.status.result.store(S_OK, Ordering::Relaxed);
+    // Release: the output and the result are seen before the ticket is.
+    stream.status.completed.store(next, Ordering::Release);
+    drop(submit);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -419,5 +579,108 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mono 1024-frame convolution is computed while `LARP_AUDIO_REVERB` is on (the
+    /// default); off, the stream has no convolver and its output is silence (the branch every
+    /// other stream takes).
+    #[test]
+    fn a_convolution_is_computed_while_the_reverb_is_on() {
+        assert!(super::super::audio::reverb(), "default");
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 2, &mut dsp),
+            S_OK
+        );
+        // One partition: the spectrum of an impulse a block late (bin k is (-1)^k), which
+        // puts the input out as it came in.
+        let ir: Vec<f32> = (0..conv::BLOCK).flat_map(|k| [if k % 2 == 0 { 1.0 } else { -1.0 }, 0.0]).collect();
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: conv::BLOCK as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let input = [0.5f32; conv::BLOCK];
+        let mut output = vec![0f32; conv::BLOCK];
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+        assert!(output.iter().any(|&s| s.abs() > 0.1), "the reverb was not computed");
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// Submissions to one stream from several threads at once each get their own ticket, one
+    /// to the total, and the status ends at the last (DropItLikeItsHot fba29a4a9's case).
+    #[test]
+    fn concurrent_submissions_get_one_ticket_each() {
+        const THREADS: usize = 8;
+        const EACH: usize = 2_000;
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 2, &mut dsp),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: 2,
+            options: 0,
+            frames: 0x200,
+            channels: 1,
+            ir_floats: 0,
+            ir: std::ptr::null(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let at = stream as usize;
+        let mut tickets: Vec<u32> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut output = vec![1.0f32; 0x200];
+                        let command = Command {
+                            gains: [1.0, 1.0],
+                            input: std::ptr::null(),
+                            output: output.as_mut_ptr(),
+                            reserved: 0,
+                        };
+                        (0..EACH)
+                            .map(|_| {
+                                let mut ticket = 0;
+                                assert_eq!(XDspSubmitCommand(at as *mut Stream, &command, &mut ticket), S_OK);
+                                assert!(output.iter().all(|&s| s == 0.0), "silence before the ticket");
+                                ticket
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        tickets.sort_unstable();
+        let total = (THREADS * EACH) as u32;
+        assert_eq!(tickets, (1..=total).collect::<Vec<_>>());
+        // SAFETY: the status lives until the stream is deactivated below.
+        let status = unsafe { &*status };
+        assert_eq!(status.submitted.load(Ordering::Acquire), total);
+        assert_eq!(status.completed.load(Ordering::Acquire), total);
+        assert_eq!(status.result.load(Ordering::Acquire), S_OK);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }

@@ -7,10 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, When};
+use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use super::{Pick, QUEUED, State, file, save, state};
+use super::{Pick, QUEUED, State, file, save, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -22,6 +22,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
+/// Not the menu's: F7 (`LARP_FIRST_PERSON_KEY`) switches the `first_person` option, menu open or not.
+pub const FIRST_PERSON: u32 = 0x200;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -44,8 +46,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; PAGE_COUNT],
+    top: [usize; PAGE_COUNT],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -60,10 +62,22 @@ pub(super) struct Menu {
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// The pages: the options' two, then Share (export and import, `share`).
+const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Share"];
+const PAGE_COUNT: usize = 3;
+const SHARE: usize = 2;
+/// The Share page's rows.
+const SHARE_ROWS: [(&str, &str); 2] = [
+    ("Export settings", "Writes this menu's options and your bindings.ini keys to larp-settings-export.ini beside settings.ini, to share. Nothing machine-specific: no resolution, no RTX 40 options."),
+    ("Import settings", "Reads larp-settings-export.ini beside settings.ini (from a friend, or the launcher's Export): each option as this menu sets it; the keys from the next start (bindings.ini kept as bindings.ini.before-import)."),
+];
 
 /// The options of page `page`, by index into the state's: not one given
-/// at the launch alone.
+/// at the launch alone. None on the Share page.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
+    if page >= PAGES.len() {
+        return Vec::new();
+    }
     (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
         .collect()
@@ -88,6 +102,15 @@ pub fn input(held: u32, anything: bool) -> bool {
     };
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    if pressed & FIRST_PERSON != 0
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Its choices are off, on.
+        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        if s.menu.open {
+            show(s);
+        }
+    }
     if pressed & TOGGLE != 0 {
         if s.menu.open {
             close(s);
@@ -137,8 +160,98 @@ fn close(s: &mut State) {
     overlay::hide();
 }
 
+/// The Share page's actions: Up/Down between Export and Import, A runs one.
+fn act_on_share(s: &mut State, act: u32) {
+    let at = s.menu.cursor[SHARE].min(SHARE_ROWS.len() - 1);
+    s.menu.note = None;
+    if act & (UP | DOWN) != 0 {
+        s.menu.cursor[SHARE] = (at + 1) % SHARE_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (SHARE + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (SHARE + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        let note = if at == 0 { export(s) } else { import(s) };
+        println!("settings       share: {note}");
+        s.menu.note = Some(note);
+    } else if act & BACK != 0 {
+        close(s);
+    }
+}
+
+/// The options and the bindings to the share file beside settings.ini.
+fn export(s: &State) -> String {
+    let settings: Vec<(&str, String)> = s
+        .opts
+        .iter()
+        .filter(|o| !o.def.at_launch())
+        .map(|o| (o.def.key, o.wanted.map_or_else(|| "default".to_owned(), |i| o.def.choices[i].text.to_owned())))
+        .collect();
+    let bindings = crate::modules::gameinput::mnk::bindings_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let path = share::path_beside(&s.path);
+    match save(&path, &share::render(&settings, bindings.as_deref())) {
+        Ok(()) => format!(
+            "Exported {} options{} to {}.",
+            settings.iter().filter(|(k, _)| !share::excluded(k)).count(),
+            if bindings.is_some() { " and your keys" } else { "" },
+            path.display()
+        ),
+        Err(e) => format!("Not exported: {} ({e}).", path.display()),
+    }
+}
+
+/// The share file beside settings.ini into the options (as the menu sets
+/// them) and bindings.ini (read at the next start).
+fn import(s: &mut State) -> String {
+    let path = share::path_beside(&s.path);
+    let shared = match share::read(&path).and_then(|t| share::parse(&t)) {
+        Ok(shared) => shared,
+        Err(e) => return format!("Not imported: {e}."),
+    };
+    let (mut set, mut skipped) = (0, 0);
+    for (key, value) in &shared.settings {
+        let found = s.opts.iter().position(|o| o.def.key.eq_ignore_ascii_case(key) && !o.def.at_launch());
+        let pick = found.filter(|&o| !share::excluded(key) && s.opts[o].env.is_none()).and_then(|o| super::parse(s.opts[o].def, value).map(|p| (o, p)));
+        match pick {
+            Some((o, p)) => {
+                if s.opts[o].wanted != p {
+                    change(s, o, p);
+                    set += 1;
+                }
+            }
+            None => skipped += 1,
+        }
+    }
+    let keys = if shared.bindings.is_empty() {
+        String::new()
+    } else {
+        use crate::modules::gameinput::mnk;
+        match mnk::bindings_path() {
+            None => " Keys not taken: mouse and keyboard is off.".to_owned(),
+            Some(p) => {
+                let merged = share::merge_bindings(mnk::DEFAULT_BINDINGS, &shared.bindings);
+                match mnk::check_bindings(&merged) {
+                    Err(e) => format!(" Keys not taken: larp would not read them ({e})."),
+                    Ok(()) => {
+                        let _ = std::fs::copy(&p, p.with_extension("ini.before-import"));
+                        match save(&p, &merged) {
+                            Ok(()) => " Keys written: they take effect at the next start.".to_owned(),
+                            Err(e) => format!(" Keys not written ({e})."),
+                        }
+                    }
+                }
+            }
+        }
+    };
+    format!("Imported: {set} options changed, {skipped} skipped.{keys}")
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == SHARE {
+        act_on_share(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -162,9 +275,9 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -269,15 +382,11 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 /// The panel for the menu as it stands, shown from the next present.
-fn show(s: &State) {
-    let page = s.menu.page;
-    let list = on_page(s, page);
-    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
-    let mut rows = Vec::new();
+/// The title row: the menu's name and its pages, `page` marked.
+fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 46;
-    for (i, name) in ["Picture", "Untested"].iter().enumerate() {
+    let mut column = 38;
+    for (i, name) in PAGE_NAMES.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -288,7 +397,57 @@ fn show(s: &State) {
         title.push(span(column, text, tone));
         column += width;
     }
-    rows.push(row(Band::Title, title));
+    row(Band::Title, title)
+}
+
+/// The Share page's panel.
+fn show_share(s: &State) {
+    let at = s.menu.cursor[SHARE].min(SHARE_ROWS.len() - 1);
+    let file = share::path_beside(&s.path);
+    let mut rows = vec![
+        title_row(SHARE),
+        row(Band::Plain, vec![span(1, "Settings to share, as one file (the launcher's Export and Import read it too).", Tone::Dim)]),
+        rule(),
+    ];
+    for (i, (label, _)) in SHARE_ROWS.iter().enumerate() {
+        let selected = i == at;
+        let value = if i == 0 { "to larp-settings-export.ini" } else { "from larp-settings-export.ini" };
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![span(LABEL_AT, *label, if selected { Tone::Heading } else { Tone::Text }), span(VALUE_AT, value, Tone::Value)],
+        ));
+    }
+    for _ in SHARE_ROWS.len()..VISIBLE {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(rule());
+    let mut about = wrap(SHARE_ROWS[at].1, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let mut place = wrap(&format!("File: {}", file.display()), (COLUMNS - 2) as usize);
+    place.resize(EFFECT_ROWS, String::new());
+    for line in place.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
+    }
+    rows.push(row(Band::Plain, vec![span(1, s.menu.note.clone().unwrap_or_default(), Tone::Later)]));
+    rows.push(rule());
+    rows.push(row(Band::Plain, vec![span(1, "Up/Down move   Left/Right page   A/Enter run   B/Esc close   F10 hide", Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+fn show(s: &State) {
+    let page = s.menu.page;
+    if page == SHARE {
+        show_share(s);
+        return;
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
     let about_page = match PAGES[page] {
         Page::Picture => "Read in the title's code.",
         Page::Untested => "Read by the title; their effect on this host is not known.",

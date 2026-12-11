@@ -188,14 +188,8 @@ fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
         .then_some((rect.right, rect.bottom))
 }
 
-/// The cursor at `x`, `y` of a client area of `size`, normalized to the
-/// interface: on an ultrawide window the interface is drawn at 16:9 in the
-/// middle (`larp_gpu` planes), so x is taken across that part.
 fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
-    let ui_width = size.1 as f32 * 16.0 / 9.0;
-    let (left, width) =
-        if size.0 as f32 > ui_width * 1.01 { ((size.0 as f32 - ui_width) / 2.0, ui_width) } else { (0.0, size.0 as f32) };
-    [((x as f32 - left) / width).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
+    [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
 }
 
 /// A window message while the mouse is the menus' (`mode` not `None`):
@@ -368,4 +362,19 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         }
     }
     pad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_starts_past_threshold_and_steps_from_last() {
+        let mut h = Held::default();
+        h.press((100, 100), [0.1, 0.1]);
+        assert_eq!(h.moved((102, 101), [0.2, 0.2]), None);
+        assert_eq!(h.moved((105, 100), [0.3, 0.3]), Some(((5, 0), [0.1, 0.1])));
+        assert!(h.dragged);
+        assert_eq!(h.moved((107, 103), [0.4, 0.4]), Some(((2, 3), [0.3, 0.3])));
+    }
 }
