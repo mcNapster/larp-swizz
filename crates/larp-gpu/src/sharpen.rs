@@ -78,7 +78,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -469,19 +469,19 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
+        // SAFETY: plain creation of a texture, in the unordered access
+        // layout DLSS writes it in.
         let result = unsafe {
             device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &made_desc,
-                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 None,
                 &mut made,
             )
@@ -494,6 +494,7 @@ impl Pass {
             }
         };
         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),
@@ -522,28 +523,68 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
-/// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// Before a DLSS evaluation into `output` (the host texture of the title's
+/// output) in linear HDR (`hdr`, the context's FFX_HDR) or not: where a
+/// strength is asked, the texture DLSS writes in its place (in the unordered
+/// access layout) and the strength, for [`record_from`] to sharpen from into
+/// the output with no copy of the picture (VODKA's zero-copy sharpen).
+pub(crate) fn prepare_dlss_target(output: *mut c_void, hdr: bool) -> Option<(ID3D12Resource, f32)> {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+        return None;
     }
-    // SAFETY: the host texture of the title's output, alive while the
-    // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let mode = mode();
-    let Some(pipeline) = pass.pipeline(&host.device, mode, hdr) else { return };
+    // SAFETY: the host texture of the title's output, alive through this call.
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?;
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    pass.pipeline(&host.device, mode(), hdr)?;
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    pass.copy(&host.device, &desc, hdr).map(|src| (src, strength))
+}
+
+/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`)
+/// writing `src` ([`prepare_dlss_target`]) in place of `output`: the pass
+/// reads `src` and writes the sharpened picture into `output` (in the
+/// unordered access layout), and the title's state is set again by its next
+/// draw or dispatch. Should the pass not run, `src` is copied into `output`.
+pub(crate) fn record_from(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    src: &ID3D12Resource,
+    output: *mut c_void,
+    hdr: bool,
+    strength: f32,
+) {
+    // SAFETY: the host texture of the title's output, alive through this call.
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let host = crate::host::host();
+    let pass = host.and_then(|h| pass(&h.device).map(|p| (h, p)));
+    let mode = mode();
+    let ready = pass.and_then(|(h, p)| p.pipeline(&h.device, mode, hdr).map(|pl| (h, p, pl)));
+    let Some((host, pass, pipeline)) = ready.filter(|_| GIVEN_UP.get().is_none()) else {
+        // DLSS's picture into the output as it is.
+        let [out_there, out_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_DEST);
+        let [src_there, src_back] = crate::barriers::around(src, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+        // SAFETY: an open list; both textures live (the list keeps `src`).
+        unsafe {
+            crate::barriers::record_textures(&list.list, &[out_there, src_there]);
+            list.list.CopyTextureRegion(&location(output), 0, 0, 0, &location(src), None);
+            crate::barriers::record_textures(&list.list, &[out_back, src_back]);
+        }
+        list.keep(src);
+        return;
+    };
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
     let (width, height) = (desc.Width as u32, desc.Height);
     let (nis, cas) = (config(strength, width, height, hdr), cas_config(strength, width, height));
     let (constants, block): (*const c_void, u32) =
@@ -563,40 +604,32 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [src_there, src_back] = crate::barriers::around(src, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
     crate::cardzones::own(
         list,
         if mode == Mode::Cas { "layer: CAS sharpening of DLSS's picture" } else { "layer: NIS sharpening of DLSS's picture" },
     );
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("{} sharpening (ours): DLSS's output copied, sharpened back into it", mode.name()));
+    list.note_op(|| format!("{} sharpening (ours): from DLSS's texture into the output, no copy", mode.name()));
     let l = &list.list;
-    // SAFETY: an open list; slots of our heap; the output, live, and our
-    // texture, which the list keeps; our heap, root signature and pipeline,
-    // live as long as the process; constants of the root signature's count.
+    // SAFETY: an open list; slots of our heap; the output, live, and `src`,
+    // which the list keeps; our heap, root signature and pipeline, live as
+    // long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as the sharpener's view of its copy of the upscaled picture");
+        host.device.CreateShaderResourceView(src, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(src), "as the sharpener's view of DLSS's picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as the sharpener's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        crate::barriers::record_textures(l, &[src_there]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, constants, 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(block), height.div_ceil(block), 1);
+        crate::barriers::record_textures(l, &[src_back]);
     }
-    list.keep(&copy);
+    list.keep(src);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }

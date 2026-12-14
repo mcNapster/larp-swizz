@@ -29,6 +29,7 @@ pub mod hookguard;
 pub mod modules;
 pub mod firstperson;
 pub mod mouselook;
+pub mod native_actions;
 pub mod prompts;
 mod registry;
 pub mod rainrange;
@@ -36,6 +37,7 @@ pub mod recguard;
 pub mod runtime;
 pub mod settings;
 pub mod stallfeed;
+pub mod swizz;
 pub mod vehicle;
 
 pub use host::HostPolicy;

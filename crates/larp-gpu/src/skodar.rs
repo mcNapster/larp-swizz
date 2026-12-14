@@ -99,7 +99,41 @@ struct Functions {
     reflex_set_options: abi::SlReflexSetOptions,
     reflex_sleep: abi::SlReflexSleep,
     pcl_set_marker: abi::SlPclSetMarker,
+    /// Reflex 2 Frame Warp's options, when it was found and is supported ([`reflex2_folder`]).
+    latewarp_set_options: Option<abi::SlLatewarpSetOptions>,
+    /// `slReflexSetCameraData` (`sl.reflex`): the camera Frame Warp warps from and to.
+    reflex_set_camera_data: Option<abi::SlReflexSetCameraData>,
 }
+
+/// Reflex 2 Frame Warp (from SFL-Larp v1.1.0/v1.1.1), `LARP_REFLEX2=1`: Streamline's
+/// `sl.latewarp` shifts each shown frame to the newest camera just before it is
+/// shown, with Skodar frame generation. The folder holding `sl.latewarp.dll`
+/// (NVIDIA's, signature checked): `bin\reflex2\`, else Streamline's own.
+fn reflex2_folder() -> Option<PathBuf> {
+    // On wherever `sl.latewarp.dll` is found; `LARP_REFLEX2=0` turns it off.
+    if std::env::var("LARP_REFLEX2").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        return None;
+    }
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("reflex2")));
+    for dir in exe_dir.into_iter().chain(std::iter::once(folder())) {
+        let dll = dir.join("sl.latewarp.dll");
+        if dll.is_file() {
+            return match crate::streamline::verify_signature(&dll) {
+                Ok(()) => Some(dir),
+                Err(why) => {
+                    tracing::warn!("Reflex 2: {} refused ({why}); off", dll.display());
+                    None
+                }
+            };
+        }
+    }
+    tracing::warn!("Reflex 2: LARP_REFLEX2=1, but no sl.latewarp.dll in bin\\reflex2 or Streamline's folder; off");
+    None
+}
+/// Frame Warp was loaded and the card supports it.
+static REFLEX2_SUPPORTED: AtomicBool = AtomicBool::new(false);
+/// Frame Warp's options were given (turned on).
+static REFLEX2_ON: AtomicBool = AtomicBool::new(false);
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 
@@ -191,10 +225,18 @@ fn load_and_init() -> Result<(), String> {
     let dir_wide = wide(&dir);
     // Its own folder first, then DLSS's (the module's comment).
     let dlss_wide = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty()).map(|p| wide(Path::new(&p)));
-    let paths: Vec<*const u16> = std::iter::once(dir_wide.as_ptr()).chain(dlss_wide.as_ref().map(|w| w.as_ptr())).collect();
+    let reflex2 = reflex2_folder();
+    let reflex2_wide = reflex2.as_deref().filter(|p| *p != dir.as_path()).map(wide);
+    let paths: Vec<*const u16> = std::iter::once(dir_wide.as_ptr())
+        .chain(dlss_wide.as_ref().map(|w| w.as_ptr()))
+        .chain(reflex2_wide.as_ref().map(|w| w.as_ptr()))
+        .collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
-    let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
+    let mut features = vec![abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
+    if reflex2.is_some() {
+        features.push(abi::FEATURE_LATEWARP);
+    }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
         show_console: false,
@@ -249,6 +291,13 @@ fn load_and_init() -> Result<(), String> {
     };
     supported(abi::FEATURE_DLSS_G, "DLSS frame generation")?;
     supported(abi::FEATURE_REFLEX, "Reflex")?;
+    if reflex2.is_some() {
+        // Not a reason to stop frame generation: Frame Warp only stays off.
+        match supported(abi::FEATURE_LATEWARP, "Reflex 2 Frame Warp") {
+            Ok(()) => REFLEX2_SUPPORTED.store(true, Relaxed),
+            Err(why) => tracing::warn!("Reflex 2: {why}; off for this run"),
+        }
+    }
     tracing::info!(library = %path.display(), sdk = "2.14.16", "Streamline loaded (manual hooking, no downloads)");
     Ok(())
 }
@@ -416,8 +465,36 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
+        latewarp_set_options: if REFLEX2_SUPPORTED.load(Relaxed) {
+            match function(abi::FEATURE_LATEWARP, c"slLatewarpSetOptions") {
+                // SAFETY: the plugin's function of that name, with the header's signature.
+                Ok(f) => Some(unsafe { std::mem::transmute::<*mut c_void, abi::SlLatewarpSetOptions>(f) }),
+                Err(why) => {
+                    tracing::warn!("Reflex 2: {why}; off for this run");
+                    None
+                }
+            }
+        } else {
+            None
+        },
+        reflex_set_camera_data: if REFLEX2_SUPPORTED.load(Relaxed) {
+            match function(abi::FEATURE_REFLEX, c"slReflexSetCameraData") {
+                // SAFETY: `slReflexSetCameraData` in `sl.reflex`, matching `sl_reflex.h`.
+                Ok(f) => Some(unsafe { std::mem::transmute::<*mut c_void, abi::SlReflexSetCameraData>(f) }),
+                Err(why) => {
+                    tracing::warn!("Reflex 2: slReflexSetCameraData unavailable ({why})");
+                    None
+                }
+            }
+        } else {
+            None
+        },
     };
-    for (feature, name) in [(abi::FEATURE_DLSS_G, "DLSS frame generation"), (abi::FEATURE_REFLEX, "Reflex")] {
+    let mut loaded = vec![(abi::FEATURE_DLSS_G, "DLSS frame generation"), (abi::FEATURE_REFLEX, "Reflex")];
+    if REFLEX2_SUPPORTED.load(Relaxed) {
+        loaded.push((abi::FEATURE_LATEWARP, "Reflex 2 Frame Warp"));
+    }
+    for (feature, name) in loaded {
         let mut version = abi::FeatureVersion {
             base: abi::BaseStructure::new(abi::FEATURE_VERSION, 1),
             version_sl: abi::Version::default(),
@@ -475,6 +552,26 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     }
     // SAFETY: the proxy's reference, now ours.
     Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue))
+}
+
+/// Two world-to-view matrices (row vectors) a cut apart: the cameras more
+/// than 1.5 m or about 15 degrees from each other. Frame Warp only shifts
+/// a frame by the turn and step of one frame's time.
+fn camera_cut(a: &abi::Float4x4, b: &abi::Float4x4) -> bool {
+    // The camera's place: -t R^T, t the fourth row, R the upper 3x3.
+    let place = |x: &abi::Float4x4| -> [f32; 3] {
+        std::array::from_fn(|i| -(0..3).map(|j| x[3][j] * x[i][j]).sum::<f32>())
+    };
+    let (pa, pb) = (place(a), place(b));
+    let step = ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2)).sqrt();
+    // The turn: the axes' dot products (cos of each axis's angle).
+    let turn = (0..3).map(|j| (0..3).map(|i| a[i][j] * b[i][j]).sum::<f32>()).fold(1.0f32, f32::min);
+    !step.is_finite() || !turn.is_finite() || step > 1.5 || turn < 0.966
+}
+
+/// Streamline was loaded and handed the device (its swap chain may wrap ours).
+pub(crate) fn loaded() -> bool {
+    FUNCTIONS.get().is_some()
 }
 
 /// The swap chain was made through the proxy, or could not be (`error`):
@@ -586,6 +683,8 @@ pub(crate) struct Frame<'a> {
 /// camera's axes and position in the world, and its projection.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CameraConstants {
+    /// World to view (Reflex 2 Frame Warp's camera data).
+    pub world_to_view: abi::Float4x4,
     pub view_to_clip: abi::Float4x4,
     pub clip_to_view: abi::Float4x4,
     pub clip_to_prev_clip: abi::Float4x4,
@@ -703,6 +802,23 @@ fn constants(f: &Frame) -> abi::Constants {
 
 /// A frame's constants with the title's camera: as the layer's own DLSS
 /// frame generation gives them ([`crate::dlssfg`]).
+/// The camera moved more than 5 m since the frame before (a teleport, a
+/// new shot the title did not flag): frame generation's history is reset,
+/// so no frame is made between two places.
+fn jumped(c: &CameraConstants) -> bool {
+    static LAST: std::sync::Mutex<Option<[f32; 3]>> = std::sync::Mutex::new(None);
+    let now: [f32; 3] = [c.position[0], c.position[1], c.position[2]];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let before = last.replace(now);
+    let Some(b) = before else { return false };
+    let d = ((now[0] - b[0]).powi(2) + (now[1] - b[1]).powi(2) + (now[2] - b[2]).powi(2)).sqrt();
+    let cut = !d.is_finite() || d > 5.0;
+    if cut {
+        once!(info, "Streamline frame generation: a camera jump ({d:.0} m) resets its history (said once)");
+    }
+    cut
+}
+
 fn camera_constants(f: &Frame, c: &CameraConstants) -> abi::Constants {
     let scale = |i: usize| {
         let s = if f.vectors_scale[i] == 0.0 { f.vectors_size[i] as f32 } else { f.vectors_scale[i] };
@@ -730,7 +846,7 @@ fn camera_constants(f: &Frame, c: &CameraConstants) -> abi::Constants {
         depth_inverted: abi::boolean(f.depth_inverted),
         camera_motion_included: abi::TRUE,
         motion_vectors_3d: abi::FALSE,
-        reset: abi::boolean(f.reset || c.reset),
+        reset: abi::boolean(f.reset || c.reset || jumped(c)),
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(f.vectors_jittered),
@@ -754,6 +870,14 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         return false;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT);
+    if let Some(set) = functions.latewarp_set_options
+        && !REFLEX2_ON.swap(true, Relaxed)
+    {
+        let options = abi::LatewarpOptions { base: abi::BaseStructure::new(abi::LATEWARP_OPTIONS, 1), reserved: 0, active: true };
+        // SAFETY: filled options for the viewport, on the presenting thread.
+        let code = unsafe { set(&viewport, &options) };
+        tracing::info!(code, result = abi::result_name(code), "Reflex 2 Frame Warp: turned on");
+    }
     let mut given = given();
     let tagged = match frame {
         Some(f) if count > 0 => {
@@ -762,6 +886,35 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != abi::RESULT_OK {
                 once!(warn, "Streamline frame generation: slSetConstants: {} ({code})", abi::result_name(code));
+            }
+            // Reflex 2 Frame Warp: the camera that drew this frame, and the
+            // newest one read now, so it warps the difference between them
+            // alone (SFL-Larp v1.1.1: passing the frame before's camera
+            // warped a whole frame too far, doubled edges).
+            if REFLEX2_ON.load(Relaxed)
+                && let Some(set_cam) = functions.reflex_set_camera_data
+                && let Some(c) = f.camera.as_ref()
+            {
+                // A cut (a teleport, a cutscene's new shot, the title's
+                // reset): nothing to warp from; the frame as drawn. Else the
+                // old frame is stretched toward a camera far away (a smear).
+                let latest = crate::dlssfg::camera_world_to_view_now()
+                    .filter(|now| !(f.reset || c.reset) && !camera_cut(&c.world_to_view, now))
+                    .unwrap_or(c.world_to_view);
+                let data = abi::ReflexCameraData {
+                    base: abi::BaseStructure::new(abi::REFLEX_CAMERA_DATA, 1),
+                    world_to_view: latest,
+                    view_to_clip: c.view_to_clip,
+                    prev_rendered_world_to_view: c.world_to_view,
+                    prev_rendered_view_to_clip: c.view_to_clip,
+                };
+                // SAFETY: filled camera data for this frame's token and the viewport.
+                let code = unsafe { set_cam(&viewport, token, &data) };
+                if code != abi::RESULT_OK {
+                    once!(warn, "Reflex 2 Frame Warp: slReflexSetCameraData: {} ({code})", abi::result_name(code));
+                } else {
+                    once!(info, "Reflex 2 Frame Warp: camera data given");
+                }
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);

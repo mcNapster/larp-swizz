@@ -318,6 +318,49 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// `LARP_FEED_DIRECT=1`: the fed heap's card buffer is made in the card's
+/// memory the CPU maps (a GPU upload heap, resizable BAR), and an
+/// announcement's bytes are taken from title memory straight into it: no
+/// upload memory, no copy-queue copy, and no submission waiting for one.
+/// The card sees the bytes from the announcement on, as the console's GPU
+/// sees title memory (the copy-queue path shows them from the next
+/// submission on). Off by default; without upload heaps, the copy queue.
+pub(crate) fn direct_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FEED_DIRECT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The fed heap's card buffer, mapped, with `LARP_FEED_DIRECT=1`.
+static DIRECT: std::sync::atomic::AtomicPtr<u8> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// With `LARP_FEED_DIRECT=1`: maps `buffer`, the fed heap's card buffer
+/// over `heap`, if the heap is a GPU upload heap ([`direct_wanted`]).
+pub(crate) fn map_direct(heap: &windows::Win32::Graphics::Direct3D12::ID3D12Heap, buffer: &ID3D12Resource) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RANGE};
+    if !direct_wanted() {
+        return;
+    }
+    // SAFETY: plain queries and a map of a buffer of ours, never unmapped.
+    unsafe {
+        if heap.GetDesc().Properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD {
+            tracing::warn!("the fed graphics heap: LARP_FEED_DIRECT=1, but its heap is not a GPU upload heap; the copy queue");
+            return;
+        }
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        let none = D3D12_RANGE { Begin: 0, End: 0 };
+        match buffer.Map(0, Some(&none), Some(&mut data)) {
+            Ok(()) if !data.is_null() => {
+                DIRECT.store(data.cast(), Ordering::Release);
+                tracing::info!(
+                    "the fed graphics heap: in the card's memory the CPU maps; announcements written straight into it, no copy \
+                     queue (LARP_FEED_DIRECT=1)"
+                );
+            }
+            r => tracing::warn!("the fed graphics heap: its card buffer could not be mapped ({r:?}); the copy queue"),
+        }
+    }
+}
+
 impl Feed {
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
@@ -328,6 +371,18 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let at = (from - start) as u64;
+        // `LARP_FEED_DIRECT=1`: straight into the mapped card buffer.
+        let direct = DIRECT.load(Ordering::Acquire);
+        if !direct.is_null() {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                take(from, model[from - start..to - start].as_mut_ptr(), to - from);
+            }
+            // SAFETY: the mapped card buffer holds the heap's whole range,
+            // `[from, to)` lies in it; written under the feed's lock.
+            take(from, unsafe { direct.add(at as usize) }, to - from);
+            return Ok(());
+        }
         // Fast path: coalesce contiguous adjacent uploads on the same staging
         // arena into a single queued copy without extra COM refcount traffic
         // (DelusionFix 1.4.0).

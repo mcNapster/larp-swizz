@@ -404,6 +404,37 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// The title's camera now, on the thread that records its upscaler dispatch.
+pub(crate) fn camera_now() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
+/// The title's camera read now (on the presenting thread, for Reflex 2 Frame
+/// Warp's `slReflexSetCameraData`, from SFL-Larp v1.1.1): world to view,
+/// row vectors, or `None` without a camera hook or a camera whose axes are not
+/// unit and square to each other (read while the title writes it).
+pub(crate) fn camera_world_to_view_now() -> Option<[[f32; 4]; 4]> {
+    let cam = camera_now()?;
+    let m = cam.matrix;
+    let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+    let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+    if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+        return None;
+    }
+    Some([
+        [right[0] as f32, up[0] as f32, back[0] as f32, 0.0],
+        [right[1] as f32, up[1] as f32, back[1] as f32, 0.0],
+        [right[2] as f32, up[2] as f32, back[2] as f32, 0.0],
+        [-dot(at, right) as f32, -dot(at, up) as f32, -dot(at, back) as f32, 1.0],
+    ])
+}
+
 /// Asks each generator whether it is there, and keeps the answers for
 /// [`offered`]: Streamline, set up when the host device was made, and AMD's
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
@@ -602,7 +633,10 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1103,7 +1137,14 @@ impl Presenting {
             let of = unsafe { plane.GetDesc() };
             crate::planes::centred([of.Width as u32, of.Height], size)
         });
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size && !centred;
+        // (swizz) Frame Warp: each picture turned by the mouse not yet shown,
+        // a generated one from its place between the title's two frames.
+        let warp = crate::framewarp::warp_for_picture(match shown {
+            Shown::Kept => 1.0,
+            Shown::Generated(i) => (i as f64 + 1.0) / (generated_each() as f64 + 1.0),
+        });
+        crate::planes::set_warp(warp);
+        let whole = [pictures.made_for.0, pictures.made_for.1] == size && !centred && warp.is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1152,7 +1193,7 @@ impl Presenting {
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presented(unsafe { self.swap_chain.Present(crate::host::present_interval(), crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1988,6 +2029,7 @@ fn present_skodar(
                 let [right, up, forward, position] = view.axes();
                 *earlier = Some(view);
                 Some(crate::skodar::CameraConstants {
+                    world_to_view: single(&view.from_world),
                     view_to_clip: single(&view.to_clip),
                     clip_to_view: single(&view.from_clip),
                     clip_to_prev_clip: single(&view.clip_to_clip_of(&before)),

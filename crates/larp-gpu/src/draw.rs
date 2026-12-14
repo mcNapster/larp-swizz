@@ -1743,14 +1743,49 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    let mut write = 0;
+    for read in 0..ranges.len() {
+        let (start, end) = ranges[read];
+        if write > 0 && start <= ranges[write - 1].1 {
+            ranges[write - 1].1 = ranges[write - 1].1.max(end);
+        } else {
+            ranges[write] = (start, end);
+            write += 1;
         }
     }
-    out
+    ranges.truncate(write);
+    ranges
+}
+
+#[cfg(test)]
+mod joined_in_place_tests {
+    use super::joined;
+
+    #[test]
+    fn joins_overlapping_adjacent_and_nested_ranges_in_place() {
+        let mut ranges = Vec::with_capacity(16);
+        ranges.extend([
+            (20, 30),
+            (10, 20),
+            (12, 15),
+            (35, 40),
+            (35, 38),
+            (50, 60),
+        ]);
+        let capacity = ranges.capacity();
+
+        let joined = joined(ranges);
+
+        assert_eq!(joined, [(10, 30), (35, 40), (50, 60)]);
+        assert_eq!(joined.capacity(), capacity);
+    }
+
+    #[test]
+    fn joins_empty_ranges_without_allocating() {
+        let ranges = Vec::new();
+        let joined = joined(ranges);
+        assert!(joined.is_empty());
+    }
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -3095,6 +3130,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
+                let _z = larp_tracy::zone_fine!("bind: table lists");
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
@@ -3108,6 +3144,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
+                let _z = larp_tracy::zone_fine!("bind: sampler tables");
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
@@ -3126,6 +3163,7 @@ impl State {
             let writes = t.stores;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
+                let _z = larp_tracy::zone_fine!("bind: memory ready");
                 // A shader that stores only through its views declares no copy of title memory
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
@@ -3139,6 +3177,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _z = larp_tracy::zone_fine!("bind: user data");
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -3170,6 +3209,7 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
+            let _zr = larp_tracy::zone_fine!("bind: root views");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
@@ -3751,7 +3791,6 @@ impl State {
             .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
             .collect();
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3800,7 +3839,7 @@ impl State {
                 slots = slots.len(),
                 views,
                 copies = spans.len(),
-                mb = bytes >> 20,
+                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -6206,6 +6245,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            // (swizz) Smoke Thinning: part of a particle draw left out.
+            let (count, instances) = crate::reactive::thinned(&self.targets, self.pipeline as usize, count, instances);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6382,6 +6423,8 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            // (swizz) Smoke Thinning: part of a particle draw left out.
+            let (indices, instances) = crate::reactive::thinned(&self.targets, self.pipeline as usize, indices, instances);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6540,9 +6583,19 @@ impl State {
             // (After a refused program's dispatch was dropped, every record is clamped:
             // `crate::indirect::guard`.)
             let guarded = parts.is_none() && crate::indirect::guarded();
-            let unclamped = parts.is_none() && !guarded;
+            // (swizz) Smoke Thinning: a see-through particle draw's records
+            // through the clamp, which keeps part of each.
+            let thin = if parts.is_none() && matches!(kind, DRAW | INDEXED) {
+                crate::reactive::indirect_keep(&self.targets, self.pipeline as usize)
+            } else {
+                None
+            };
+            let unclamped = parts.is_none() && !guarded && thin.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset))
+            } else if let Some(keep) = thin {
+                let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound_thinned(list, (&args.buffer, offset), count, (kind, stride, max), keep)
             } else if guarded {
                 let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 crate::indirect::bound(list, (&args.buffer, offset), count, (kind, stride, max))

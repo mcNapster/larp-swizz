@@ -16,6 +16,10 @@
 //! works; weather types a season lacks map to that season's own; the season
 //! follows the story, forward only.
 //!
+//! The rain fix (#249, after KetcappDev's Universal Rain Fix, MIT; from larp-dilih's 1.3
+//! playtest via Golden Hour): rainy weather types the cycle uses that point at a
+//! precipitation preset with no rain get their kind's rainy preset. `LARP_RAIN_FIX=0` off.
+//!
 //! All seasonal weather equivalences and cycle/subseason hashes are discovered
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables: no title data tables or asset strings are embedded.
@@ -862,6 +866,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
+    RAIN_RECHECK.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.lock_accum_sec = 0.0;
         wd.mission_ended_at = None;
@@ -956,6 +961,7 @@ extern "system" fn hook_update_dynamic() {
     orig();
 
     unsafe {
+        rain_tick(t);
         if !weather_tables_ready(t) {
             return;
         }
@@ -1091,6 +1097,184 @@ extern "system" fn hook_update_dynamic() {
 // ---------------------------------------------------------------------------
 // Installation
 // ---------------------------------------------------------------------------
+// Rain fix (#249; KetcappDev's Universal Rain Fix, MIT)
+// ---------------------------------------------------------------------------
+
+/// The title's name hash (lower case, one byte at a time), as its weather kinds are named.
+const fn joaat(s: &str) -> u32 {
+    let b = s.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < b.len() {
+        h = h.wrapping_add(b[i].to_ascii_lowercase() as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
+}
+
+/// The weather types the cycle uses start here; below are the base types, the donors among them.
+const FIRST_CYCLE_TYPE: usize = 17;
+const TYPE_STRIDE: usize = 0x38;
+const TYPE_PRESET_AT: usize = 0x28;
+const TYPE_KIND_AT: usize = 0x30;
+/// A precipitation preset's rain amount (f32; 0: dry).
+const PRESET_RAIN_AT: usize = 0x18;
+const RAIN_RECHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// Each rainy kind and the base type whose preset rains like it (the Universal Rain Fix's map).
+const RAINY: [(u32, usize); 6] = [
+    (joaat("rain"), 8),
+    // Heavy rain: the thunderstorm's preset (the heaviest, 1.0).
+    (joaat("heavyrain"), 10),
+    (joaat("shower"), 12),
+    (joaat("drizzle"), 7),
+    (joaat("thunderstorm"), 10),
+    // Tropical storm: the hurricane's preset.
+    (joaat("tropicalstorm"), 11),
+];
+
+/// The rain fix is on (`LARP_RAIN_FIX`, and its byte check passed).
+static RAIN_ON: AtomicBool = AtomicBool::new(false);
+/// Look at the table at the next step (a save loaded).
+static RAIN_RECHECK: AtomicBool = AtomicBool::new(true);
+
+struct RainState {
+    table: usize,
+    count: usize,
+    at: Option<Instant>,
+    /// The table's layout was not the one expected: left alone until it is made again.
+    refused: bool,
+}
+
+static RAIN: Mutex<RainState> = Mutex::new(RainState { table: 0, count: 0, at: None, refused: false });
+
+/// One weather type as read: its kind's name hash and its preset's rain, where readable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TypeView {
+    kind: Option<u32>,
+    rain: Option<f32>,
+}
+
+#[derive(Debug, PartialEq)]
+enum RainPlan {
+    /// (type, donor base type) pairs: the type takes the donor's preset.
+    Repairs(Vec<(usize, usize)>),
+    /// A donor base type's preset does not rain: not the layout expected, nothing to change.
+    DonorDry(usize),
+}
+
+/// Which cycle types of a rainy kind point at a preset that does not rain, and the base type
+/// whose preset each takes.
+fn rain_repairs(types: &[TypeView]) -> RainPlan {
+    let mut out = Vec::new();
+    for (i, t) in types.iter().enumerate().skip(FIRST_CYCLE_TYPE) {
+        let Some(kind) = t.kind else { continue };
+        let Some(&(_, donor)) = RAINY.iter().find(|(k, _)| *k == kind) else { continue };
+        // Unreadable preset: left alone. One that rains already: nothing to do.
+        let Some(rain) = t.rain else { continue };
+        if rain > 0.0 {
+            continue;
+        }
+        match types.get(donor).and_then(|d| d.rain) {
+            Some(r) if r > 0.0 => out.push((i, donor)),
+            _ => return RainPlan::DonorDry(donor),
+        }
+    }
+    RainPlan::Repairs(out)
+}
+
+/// An address in the title's heap (user space, aligned).
+fn plausible(p: usize) -> bool {
+    (0x1_0000..0x8000_0000_0000).contains(&p) && p.is_multiple_of(4)
+}
+
+/// The weather types table (its address and the types as read), if loaded.
+///
+/// # Safety
+/// The title's weather globals of this build (`t`).
+unsafe fn read_types(t: &At) -> Option<(usize, Vec<TypeView>)> {
+    let g = &t.w.globals;
+    let n = unsafe { get::<u32>(t.g(g.weather_type_count)) } as usize;
+    let table = unsafe { get::<usize>(t.g(g.weather_types_ptr)) };
+    if !(FIRST_CYCLE_TYPE + 1..=MAX_WEATHER_TYPES).contains(&n) || !plausible(table) {
+        return None;
+    }
+    let types = (0..n)
+        .map(|i| {
+            let rec = table + i * TYPE_STRIDE;
+            // SAFETY: the title's loaded table of `n` records; the pointers in it checked plausible.
+            unsafe {
+                let kind = get::<usize>(rec + TYPE_KIND_AT);
+                let preset = get::<usize>(rec + TYPE_PRESET_AT);
+                TypeView {
+                    kind: plausible(kind).then(|| get::<u32>(kind)),
+                    rain: plausible(preset).then(|| get::<f32>(preset + PRESET_RAIN_AT)),
+                }
+            }
+        })
+        .collect();
+    Some((table, types))
+}
+
+/// Once a weather step: when the types table is new, a save loaded, or every few seconds, points
+/// the rainy types that do not rain at their kind's rainy preset.
+///
+/// # Safety
+/// On the title's weather step (its thread), with `t` this build's.
+unsafe fn rain_tick(t: &At) {
+    if !RAIN_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut st) = RAIN.try_lock() else { return };
+    let g = &t.w.globals;
+    let count = unsafe { get::<u32>(t.g(g.weather_type_count)) } as usize;
+    let table = unsafe { get::<usize>(t.g(g.weather_types_ptr)) };
+    let now = Instant::now();
+    let changed = table != st.table || count != st.count;
+    let due = RAIN_RECHECK.swap(false, Ordering::AcqRel)
+        || changed
+        || st.at.is_none_or(|at| now.saturating_duration_since(at) >= RAIN_RECHECK_EVERY);
+    if !due {
+        return;
+    }
+    st.at = Some(now);
+    if changed {
+        st.table = table;
+        st.count = count;
+        st.refused = false;
+    }
+    if st.refused {
+        return;
+    }
+    let Some((table, types)) = (unsafe { read_types(t) }) else { return };
+    match rain_repairs(&types) {
+        RainPlan::Repairs(r) if r.is_empty() => {}
+        RainPlan::Repairs(r) => {
+            for &(i, donor) in &r {
+                // SAFETY: two records of the loaded table (indices below its count).
+                unsafe {
+                    let preset = get::<usize>(table + donor * TYPE_STRIDE + TYPE_PRESET_AT);
+                    put::<usize>(table + i * TYPE_STRIDE + TYPE_PRESET_AT, preset);
+                }
+            }
+            tracing::info!(
+                "weather: rain fix: {} rainy weather types given a precipitation preset that rains ({} types in the table)",
+                r.len(),
+                types.len()
+            );
+        }
+        RainPlan::DonorDry(donor) => {
+            st.refused = true;
+            tracing::warn!("weather: rain fix: base type #{donor}'s preset does not rain: not the layout expected, nothing changed");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 
 /// Whether the fix is asked for: on unless `LARP_WEATHER_FIX` is `0` or
 /// `off`, and not with the older fix (`LARP_WEATHER=classic`).
@@ -1135,6 +1319,19 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
     }
 
     let _ = AT.set(At { w, base });
+
+    // The rain fix (#249, Universal Rain Fix; via larp-dilih 1.3 and Golden Hour): rides the
+    // weather step, on unless LARP_RAIN_FIX=0; its own byte check first.
+    let rain_off = std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+    let c = w.rain_check;
+    if rain_off {
+        tracing::info!("weather: rain fix off (LARP_RAIN_FIX=0)");
+    } else if same(c.rva, c.old) {
+        RAIN_ON.store(true, Ordering::Relaxed);
+        tracing::info!("weather: rain fix armed (bytes at title+{:#x} as expected; LARP_RAIN_FIX=0 turns it off)", c.rva);
+    } else {
+        tracing::warn!("weather: rain fix off: the bytes at title+{:#x} are not the ones expected", c.rva);
+    }
 
     // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl`).
     let mut placed = 0usize;
@@ -1219,4 +1416,90 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
 
     tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
     placed == 11
+}
+
+#[cfg(test)]
+mod rain_tests {
+    use super::*;
+
+    fn dry(kind: u32) -> TypeView {
+        TypeView { kind: Some(kind), rain: Some(0.0) }
+    }
+
+    /// The base types 0..17: the donors rain, the rest are dry and of no rainy kind.
+    fn bases() -> Vec<TypeView> {
+        (0..FIRST_CYCLE_TYPE)
+            .map(|i| TypeView {
+                kind: Some(0x1000 + i as u32),
+                rain: Some(match i {
+                    7 => 0.4,
+                    8 => 0.6,
+                    10 => 1.0,
+                    11 => 0.8,
+                    12 => 0.2,
+                    _ => 0.0,
+                }),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn kind_hashes_are_the_titles() {
+        // The Universal Rain Fix's table of kinds.
+        assert_eq!(joaat("RAIN"), 0x54A6_9840);
+        assert_eq!(joaat("heavyrain"), 0x7D71_0BF6);
+        assert_eq!(joaat("shower"), 0xE726_79D5);
+        assert_eq!(joaat("drizzle"), 0x995C_7F44);
+        assert_eq!(joaat("thunderstorm"), 0x7C1C_4A13);
+        assert_eq!(joaat("tropicalstorm"), 0x6515_D1FA);
+    }
+
+    #[test]
+    fn dry_rainy_types_take_their_kinds_preset() {
+        let mut t = bases();
+        t.push(dry(joaat("rain"))); // 17
+        t.push(dry(joaat("clouds"))); // 18: not rainy
+        t.push(TypeView { kind: Some(joaat("shower")), rain: Some(0.3) }); // 19: rains already
+        t.push(dry(joaat("tropicalstorm"))); // 20
+        t.push(TypeView { kind: Some(joaat("drizzle")), rain: None }); // 21: preset unreadable
+        t.push(TypeView { kind: None, rain: Some(0.0) }); // 22: kind unreadable
+        t.push(dry(joaat("heavyrain"))); // 23
+        assert_eq!(rain_repairs(&t), RainPlan::Repairs(vec![(17, 8), (20, 11), (23, 10)]));
+    }
+
+    #[test]
+    fn base_types_are_never_changed() {
+        let mut t = bases();
+        t[3] = dry(joaat("rain"));
+        assert_eq!(rain_repairs(&t), RainPlan::Repairs(vec![]));
+    }
+
+    #[test]
+    fn a_dry_donor_refuses_everything() {
+        let mut t = bases();
+        t[8].rain = Some(0.0);
+        t.push(dry(joaat("drizzle")));
+        t.push(dry(joaat("rain")));
+        assert_eq!(rain_repairs(&t), RainPlan::DonorDry(8));
+    }
+
+    #[test]
+    fn repaired_types_are_left_alone_the_next_time() {
+        let mut t = bases();
+        t.push(dry(joaat("thunderstorm")));
+        let RainPlan::Repairs(r) = rain_repairs(&t) else { panic!() };
+        for (i, donor) in r {
+            t[i].rain = t[donor].rain;
+        }
+        assert_eq!(rain_repairs(&t), RainPlan::Repairs(vec![]));
+    }
+
+    #[test]
+    fn heap_addresses_only() {
+        assert!(!plausible(0));
+        assert!(!plausible(0x10));
+        assert!(plausible(0x1_4000_0000));
+        assert!(!plausible(0x1_4000_0002));
+        assert!(!plausible(0xFFFF_8000_0000_0000));
+    }
 }

@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+/// (larp-swizz, kept with VODKA's translator) the wave32 tile-list allocation patch.
 mod tile_alloc;
 
 pub use dxbc::{Container, FourCC, Part};
@@ -55,24 +56,26 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
+        include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
-        include_str!("emit/levers.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/meshcounts.rs"),
+        include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/own_bits.rs"),
+        include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
-        include_str!("emit/strips.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
@@ -87,29 +90,22 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
-        include_str!("tile_alloc.rs"),
     ]
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `larp-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
-    "LARP_BARRIER_UAV",
-    "LARP_BFE_NATIVE",
-    "LARP_BVH_FENCES",
-    "LARP_COLOUR_GUARD",
-    "LARP_JOIN_EDGES",
-    "LARP_LEGACY_FINITE",
-    "LARP_LEGACY_NEUTRAL",
-    "LARP_LOOP_EXIT",
+    "LARP_CLASSIFIER_UINT",
+    "LARP_F16_NATIVE",
+    "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",
-    "LARP_MAD64_CARRY_DWORDS",
     "LARP_MESH_EDGE_FLAGS",
-    "LARP_MINMAX_NONZERO",
-    "LARP_MOVREL_WATERFALL",
-    "LARP_NV_USER_ZERO",
+    "LARP_MESH_EXACT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
-    "LARP_TILE_ALLOC_PATCH",
-    "LARP_TILE_BALANCE_CAP",
 ];

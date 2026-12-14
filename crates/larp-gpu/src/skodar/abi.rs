@@ -69,6 +69,8 @@ pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
+/// NVIDIA Reflex 2 Frame Warp ("late warp", `sl.latewarp`; needs sl.common, sl.pcl and sl.reflex).
+pub const FEATURE_LATEWARP: u32 = 6;
 
 // Buffer types (`sl::BufferType`).
 pub const BUFFER_DEPTH: u32 = 0;
@@ -668,6 +670,28 @@ pub type SlSetD3DDevice = unsafe extern "C" fn(*mut c_void) -> i32;
 // Per-feature functions (`slGetFeatureFunction`).
 pub type SlDlssGetOptimalSettings = unsafe extern "C" fn(*const DlssOptions, *mut DlssOptimalSettings) -> i32;
 pub type SlDlssSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssOptions) -> i32;
+/// `sl::LatewarpOptions` (the plugin's GUID, read from sl.latewarp 2.12): version 1 is the base and its
+/// `active` switch at +0x24 (+0x20 is left 0; versions 2 and 3 add a u64 at +0x28 and a byte at +0x30).
+pub const LATEWARP_OPTIONS: StructType = guid(0xf914_7248, 0x3ebc, 0x4c44, [0x9b, 0xe9, 0x8d, 0xee, 0x5e, 0x6c, 0x05, 0xf1]);
+#[repr(C)]
+pub struct LatewarpOptions {
+    pub base: BaseStructure,
+    pub reserved: u32,
+    pub active: bool,
+}
+pub type SlLatewarpSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const LatewarpOptions) -> i32;
+/// `sl::ReflexCameraData` (`sl_reflex.h`, version 1): feeds current and previous rendered
+/// `worldToView` + `viewToClip` matrices to Reflex 2 Frame Warp (`sl.latewarp`).
+pub const REFLEX_CAMERA_DATA: StructType = guid(0xc83c_bb02, 0xb4e2, 0x4260, [0x9c, 0xa2, 0xd0, 0xc3, 0xde, 0x3a, 0x96, 0x84]);
+#[repr(C)]
+pub struct ReflexCameraData {
+    pub base: BaseStructure,
+    pub world_to_view: Float4x4,
+    pub view_to_clip: Float4x4,
+    pub prev_rendered_world_to_view: Float4x4,
+    pub prev_rendered_view_to_clip: Float4x4,
+}
+pub type SlReflexSetCameraData = unsafe extern "C" fn(*const ViewportHandle, *const FrameToken, *const ReflexCameraData) -> i32;
 pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const DlssgOptions) -> i32;
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;

@@ -1,6 +1,6 @@
 # Larp Swizz
 
-**Version 1.1** (2026-12-11). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+**Version 1.2** (2026-12-14). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
 shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
 bottom). `SWIZZ.md` lists the 1.0 changes, `docs/SWITCHES.md` the `LARP_*` switches.
 
@@ -34,7 +34,7 @@ The old launcher is gone: `larpswizz.exe` is now Larp Swizz's own launcher (blac
 pages). Its settings are in `LarpSwizz.ini` beside it.
 
 - **Play:** the game's exe, resolution (your screen's size first), Window or Fullscreen (borderless),
-  Xbox Series X or S, DLSS preset (M, L, K, J), and which sharpener DLSS uses (NIS or CAS).
+  Xbox Series X or S, DLSS preset (M, L, K, J), which sharpener DLSS uses (NIS or CAS), and HDR.
 - **Graphics:** every option of the game's `settings.ini`, with what each one does. Upscaler, render
   scale (Upscaler mode: DLAA, 0.9 down to Ultra Performance), sharpening, frame generation and so on.
 - **Swizz:** Windows Developer Mode, Kerosene on or off, bind-fast, the hitch logger, the weather fix,
@@ -44,6 +44,53 @@ pages). Its settings are in `LarpSwizz.ini` beside it.
 - **About:** version and credits.
 
 The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
+
+## What's new in 1.2
+
+Every change was measured on an RTX 4090 with a moving test (on foot through nine places, 11 s each)
+and checked by screenshots; what made the game slower or changed the picture was left out.
+
+**Faster ray tracing**
+- Static scenery is ray traced with the fast-trace flag and the top level built for speed
+  (`LARP_RT_FAST_TRACE=3`, the default; 0 off). About +1 fps.
+
+**Frame generation**
+- **Reflex 2 Frame Warp** with Skodar frame generation: each shown frame is turned to the camera's
+  newest position just before it reaches the screen, so turning feels more direct. On by default,
+  through NVIDIA Streamline's `sl.latewarp` (in `bin\streamline`); `LARP_REFLEX2=0` turns it off.
+- No more smear after a teleport or a camera cut: a camera jump of more than 5 m resets frame
+  generation's history, and Frame Warp skips cuts.
+- Reflex no longer adds its own sleep while Skodar's frame generation runs: higher, evener frame
+  rates at 3x (`LARP_REFLEX_SKODAR_SLEEP=1` brings it back).
+
+**Picture**
+- **HDR**: a new row on the launcher's Play page and in F10 (Picture). HDR10 output on an HDR screen,
+  with Windows' "Use HDR" on; read when the game starts. Two HDR fixes from Golden Hour: at an output
+  under 4K (2560x1440, 3440x1440) the game's 10-bit picture now goes first, where the interface's
+  8-bit plane made the window SDR; and faint interface edges are no longer far too bright.
+- Correct hair and lighting: the sun-shadow shader replacement is left out by default (from
+  SFL-Larp; `LARP_NVIDIA_SHADOW_REPLACE=1` keeps it), and hair takes the tiled shadows again (title
+  patch from larp-frontier; `LARP_HAIR_TILE_SHADOWS=off`).
+- A palm frond stretched into a spike near the boat ramp at some angles: VODKA's foliage mesh
+  replacements are out again.
+- Shader translator merged with VODKA's (translator v2); DLSS writes straight into the sharpener's
+  input (no copy).
+
+**World**
+- **Rain fix**: rainy weather types that pointed at a rain preset with no rain get their kind's
+  rainy one, so rain clouds bring rain (45 of the game's 168 weather types; `LARP_RAIN_FIX=0` off).
+  After KetcappDev's Universal Rain Fix, by way of larp-dilih and Golden Hour.
+
+**Presentation options** (off by default, from larp-frontier after Special K)
+- `LARP_VSYNC=1..4` (V-Sync at a part of the refresh rate, late frames dropped),
+  `LARP_LATENT_SYNC=1` (frames paced to the screen's scan-out without V-Sync's queue),
+  `LARP_MAX_FRAME_LATENCY`.
+
+**Controls and menus**
+- F10 Controls and Screen pages; mouse and keyboard through the game's native actions (VODKA);
+  DualSense light bar (`LARP_DS_LIGHTBAR`).
+- About 30 performance and stability fixes from upstream larp (descriptor, buffer object, copy and
+  input paths).
 
 ## What's new in 1.1
 
@@ -98,6 +145,27 @@ The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.
 - Shader translator fixes: reciprocal rounding (#3251), signed overflow flag on scalar add and
   subtract, half-float conversion rewritten (checked on all 2^32 inputs), cube map LOD clamp (#3832).
 - Video memory budget fix (PR 727) and a 9.5 GiB shared-memory threshold.
+
+## The Larp Swizz menu (F10)
+
+larp's own F10 menu now has four more pages after Share: **Perf**, **Player**, **Vehicle** and
+**World**. They run inside the game through its own script functions, called straight from larp (no
+extra DLL), and work with or without Kerosene loaded. Choices are kept in `swizz.ini` beside
+settings.ini. Tab or Left/Right changes page, Up/Down moves, Enter changes or runs, Esc closes.
+
+- **Perf**: Smoke Opacity (100 / 75 / 50 / 25 %, or Auto: thinner only while the frame rate drops below
+  your normal), Smoke Distance Fade (far smoke dissolves), Fire Guard (watches the frame rate: when it stays under the target for 2 s, fires and smoke
+  past 30 m are cleared), Fire Limit, Fire Time Limit, No Car Fires, No Chain Explosions, Wreck Cleanup
+  (wrecks and bodies 10 to 120 m away, once off screen that long), Bullet Impact Size, Traffic and
+  Pedestrian Density, Clear Fire Now.
+- **Player**: God Mode, Never Wanted, Unlimited Stamina, No Ragdoll, Police Ignore You, Everyone
+  Ignores You, Invisible, Heal, Clear Wanted Level.
+- **Vehicle**: Indestructible, Auto Repair, Keep Clean, Repair Now, Boost, Stop Dead.
+- **World**: Game Speed (slow motion), Freeze Clock, Set 07:00 / 12:00 / 19:00 / 00:00, Gravity, No
+  Random Police, Peds Flee From You, Clear Area.
+
+`play.log` has `swizz` lines for what the menu does. `LARP_SWIZZ_MENU=0` leaves the game alone.
+Use either these fire settings or Kerosene's, not both at once.
 
 ## Fire, smoke and frame rate
 
@@ -188,6 +256,8 @@ who wrote it. In short:
   (harp), **cuddlyblanket** and **mythical** (larp-frontier), the **GhostX** authors,
   **LovelyCrybaby** (thanos-larp), the larp-dan authors, and **sov87** (the weather fix).
 - **ACDevkit** and the Kerosene contributors for **Kerosene** (MIT), with ViceHook.
+- **Ethan Aldrich** for **ViceHook** (MIT): the Larp Swizz menu binds the game's natives and runs its
+  tick the way ViceHook does, rewritten in larp; its features follow Kerosene's tested calls.
 - **[XCL](https://github.com/ivall/xcl)** by ivall (a reference only; nothing copied).
 - Third-party libraries: AMD D3D12 Memory Allocator and FidelityFX CAS, NVIDIA Image Scaling (MIT),
   libdeflate (Eric Biggers, MIT), and NVIDIA DLSS / Streamline and AMD FidelityFX runtimes, which the

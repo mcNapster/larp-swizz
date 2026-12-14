@@ -21,6 +21,8 @@ pub struct Strips {
     pub overlay: bool,
     pub gradient: bool,
     pub dof: bool,
+    /// (VODKA) heat shimmer: the programs' own no-haze path (`LARP_NO_HEAT_HAZE=1`).
+    pub heat_haze: bool,
 }
 
 /// What the environment asks (`LARP_NO_SCREEN_OVERLAY`, `LARP_NO_SCREEN_GRADIENT`,
@@ -29,7 +31,12 @@ pub fn asked() -> Strips {
     static ASKED: std::sync::OnceLock<Strips> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-        Strips { overlay: on("LARP_NO_SCREEN_OVERLAY"), gradient: on("LARP_NO_SCREEN_GRADIENT"), dof: on("LARP_NO_DOF") }
+        Strips {
+            overlay: on("LARP_NO_SCREEN_OVERLAY"),
+            gradient: on("LARP_NO_SCREEN_GRADIENT"),
+            dof: on("LARP_NO_DOF"),
+            heat_haze: on("LARP_NO_HEAT_HAZE"),
+        }
     })
 }
 
@@ -285,8 +292,131 @@ fn patches_with(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     if strips.dof {
         out.extend(dof_clamps(native));
     }
+    if strips.heat_haze {
+        out.extend(heat_haze_patch(native));
+    }
     out
 }
+
+/// Heat haze (`LARP_NO_HEAT_HAZE=1`) in `PS_EarlyComposite_HeatHaze_*`: the
+/// four early-composite variants (`Simple`, `Double`, and their `Downsample`
+/// counterparts) test the heat-haze intensity constants at CB offset `0x118`,
+/// preload the undistorted `(uv.x, uv.y)` into the export VGPRs, and guard
+/// the entire 8-sample spherical-noise UV distortion block with
+/// `s_cbranch_vccnz +rel16`. Turning that conditional branch into an
+/// unconditional `s_branch +rel16` takes the shader's own built-in no-haze
+/// fast path, exporting clean undistorted UVs while leaving the rest of the
+/// early composite intact.
+fn early_composite_heat_haze_branch(native: &NativeProgram) -> Option<(usize, u32)> {
+    if native.stage != HwStage::Ps {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    insns.windows(11).find_map(|w| {
+        let [load, wait, or, cmp, csel, mov_f, vcmp, mov_y, mov_x, andn2, branch] = w else {
+            return None;
+        };
+        if load.name() != Some("s_buffer_load_dwordx2")
+            || wait.name() != Some("s_waitcnt")
+            || or.name() != Some("s_or_b32")
+            || cmp.name() != Some("s_cmp_lg_u32")
+            || csel.name() != Some("s_cselect_b32")
+            || mov_f.name() != Some("v_mov_b32")
+            || vcmp.name() != Some("v_cmp_eq_u32")
+            || mov_y.name() != Some("v_mov_b32")
+            || mov_x.name() != Some("v_mov_b32")
+            || andn2.name() != Some("s_andn2_b64")
+            || branch.name() != Some("s_cbranch_vccnz")
+        {
+            return None;
+        }
+        let Fields::Smem {
+            data: Some(Operand::Scalar { dwords: 2, .. }),
+            offset: 0x118,
+            ..
+        } = load.fields(native.wave64)
+        else {
+            return None;
+        };
+        let &[word] = branch.words.as_slice() else {
+            return None;
+        };
+        let rel = word & 0xffff;
+        if word >> 16 != 0xbf87 || rel == 0 || rel >= 0x8000 {
+            return None;
+        }
+        Some((branch.offset, 0xbf82_0000 | rel))
+    })
+}
+
+/// Heat haze (`LARP_NO_HEAT_HAZE=1`) in `CS_ApplyDiffusionInScattering_HeatHaze`
+/// and `CS_IndirectApplyDiffusionInScattering_HeatHaze`: both compute shaders
+/// split lanes into a "no heat haze" `if` branch (`v_mov_b32 v<h>, 0;
+/// s_waitcnt vmcnt(0)`) and a heat-haze `else` branch (`s_andn2_b64 exec,
+/// s[save], exec; s_cbranch_execz +rel`) containing the 6-sample spherical
+/// noise distortion guarded by the `1e-5` (`0x3727c5ac`) amplitude threshold,
+/// followed by the atmospheric sky/in-scattering pass. Making every active
+/// lane take the `if` branch (`s_and_saveexec_b64 s[d:d+1], vcc` ->
+/// `s_mov_b64 s[d:d+1], exec`, or `v_cmpx_eq_u32 exec, 0, v<m>` -> `s_nop`)
+/// zeros the haze factor, skips the entire heat-haze distortion & motion
+/// perturbation block, preserves `vcc`, and leaves sky/atmosphere scattering
+/// untouched.
+fn scattering_heat_haze_guard(native: &NativeProgram) -> Option<(usize, u32)> {
+    const THRESHOLD: u32 = 0x3727_c5ac; // 1e-5f heat-haze amplitude threshold
+    const NOP: u32 = 0xbf80_0000;
+    if native.stage != HwStage::Cs {
+        return None;
+    }
+    let insns = gfx10::decode(&native.code).ok()?;
+    let has_threshold = insns.iter().any(|i| {
+        i.name() == Some("v_cmpx_lt_f32") && matches!(i.words.as_slice(), [_, THRESHOLD])
+    });
+    if !has_threshold {
+        return None;
+    }
+    insns.windows(6).find_map(|w| {
+        let [guard, skip_if, zero, wait, flip, skip_else] = w else {
+            return None;
+        };
+        if skip_if.name() != Some("s_cbranch_execz")
+            || skip_if.words.first().copied() != Some(0xbf88_0002)
+            || zero.name() != Some("v_mov_b32")
+            || !matches!(zero.words.as_slice(), &[z] if z & 0xfe01_ffff == 0x7e00_0280)
+            || wait.name() != Some("s_waitcnt")
+            || flip.name() != Some("s_andn2_b64")
+            || skip_else.name() != Some("s_cbranch_execz")
+        {
+            return None;
+        }
+        let &[else_w] = skip_else.words.as_slice() else {
+            return None;
+        };
+        let rel = else_w & 0xffff;
+        if else_w >> 16 != 0xbf88 || rel < 0x100 || rel >= 0x8000 {
+            return None;
+        }
+        let &[gw] = guard.words.as_slice() else {
+            return None;
+        };
+        if guard.name() == Some("s_and_saveexec_b64") && gw & 0xff80_ffff == 0xbe80_246a {
+            let sdst = (gw >> 16) & 0x7f;
+            // s_mov_b64 s[sdst:sdst+1], exec (preserves vcc and keeps all active lanes in `if`)
+            return Some((guard.offset, 0xbe80_047e | (sdst << 16)));
+        }
+        if guard.name() == Some("v_cmpx_eq_u32") && gw & 0xfffe_00ff == 0x7da4_0080 {
+            // exec already equals the saved mask (from the prior s_mov_b64 s[save], exec)
+            return Some((guard.offset, NOP));
+        }
+        None
+    })
+}
+
+/// Heat haze patch for either early-composite pixel shaders or atmospheric
+/// scattering compute shaders.
+fn heat_haze_patch(native: &NativeProgram) -> Option<(usize, u32)> {
+    early_composite_heat_haze_branch(native).or_else(|| scattering_heat_haze_guard(native))
+}
+
 
 /// Every word the switches set change in `native` (its code as stored): byte offset and
 /// replacement. Empty with none set, without decoding anything.
@@ -314,9 +444,9 @@ mod tests {
     const NOP: u32 = 0xbf80_0000;
     const WAIT: u32 = 0xbf8c_0000;
     const SCC1: u32 = 0xbf85_0000;
-    const OVERLAY: Strips = Strips { overlay: true, gradient: false, dof: false };
-    const GRADIENT: Strips = Strips { overlay: false, gradient: true, dof: false };
-    const DOF: Strips = Strips { overlay: false, gradient: false, dof: true };
+    const OVERLAY: Strips = Strips { overlay: true, gradient: false, dof: false, heat_haze: false };
+    const GRADIENT: Strips = Strips { overlay: false, gradient: true, dof: false, heat_haze: false };
+    const DOF: Strips = Strips { overlay: false, gradient: false, dof: true, heat_haze: false };
 
     fn program(stage: HwStage, words: &[u32]) -> NativeProgram {
         NativeProgram {

@@ -2030,6 +2030,7 @@ fn create() -> windows::core::Result<Host> {
             Some(native) => native,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: queue_priority(),
                 ..Default::default()
             })?,
         };
@@ -2041,6 +2042,7 @@ fn create() -> windows::core::Result<Host> {
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Priority: queue_priority(),
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -6958,6 +6960,22 @@ impl Host {
         }
     }
 
+    /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
+    /// work so [`Host::copy_queue`] can advance and signal concurrently with
+    /// CPU submission preparation. Called under the submission lock, as
+    /// [`Host::copy_send`] is.
+    fn signal_copies(&self) {
+        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+            let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // SAFETY: our queue and its fence.
+            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            }
+            self.copy_sent.store(value, Ordering::Release);
+            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
     /// the copy queue's fence signalled behind what it was sent since its
@@ -6968,15 +6986,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
-            }
-            self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
-        }
+        self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -9692,6 +9702,10 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // Signal the copy fence immediately after all copy uploads for this
+        // submission are sent so the copy queue completes and signals
+        // concurrently with sparse/card_before/Touch::of prep work.
+        self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -12581,6 +12595,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -12653,6 +12668,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -12696,12 +12712,24 @@ static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let tearing = if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+    // With the waitable flag where `crate::presentsync` made it so (given again at every resize).
+    DXGI_SWAP_CHAIN_FLAG(tearing.0 | crate::presentsync::swap_chain_flag().0)
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
+/// Whether the swap chain may tear ([`TEARING`]).
+pub(crate) fn tearing_allowed() -> bool {
+    TEARING.load(Ordering::Relaxed)
+}
+
+/// The interval of the host's presents (`crate::presentsync`: V-Sync, drop late frames; 0 by default).
+pub(crate) fn present_interval() -> u32 {
+    crate::presentsync::present_args(TEARING.load(Ordering::Relaxed)).0
+}
+
+/// The flags of a present ([`TEARING`], `crate::presentsync`).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+    crate::presentsync::present_args(TEARING.load(Ordering::Relaxed)).1
 }
 
 struct Presenter {
@@ -12845,6 +12873,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        first_sized: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -12877,11 +12906,15 @@ impl Host {
         // (`crate::planes::place`): the picture keeps the first's size.
         let centred = over.iter().any(|plane| crate::planes::centred([plane.2, plane.3], [own.0, own.1]));
         let (width, height) =
-            if centred { own } else { over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))) };
+            if centred || first_sized { own } else { over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))) };
         // The first plane is copied where it has the picture's size, and
         // drawn stretched where it has not; drawn too under a centred plane,
         // whose draw reads it (`crate::planes::menu_sides`).
-        let whole = own == (width, height) && !centred && !crate::planes::exposure_active();
+        // (swizz) Frame Warp: the picture layer drawn through the turn the
+        // game has not shown yet (`crate::framewarp`), not copied.
+        let warp = crate::framewarp::warp_for_present(crate::dlssfg::running().is_none());
+        crate::planes::set_warp(warp);
+        let whole = own == (width, height) && !centred && !crate::planes::exposure_active() && warp.is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -13059,7 +13092,13 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                // Latent Sync (`crate::presentsync`): the present timed to the vertical blank, not
+                // with frame generation showing its own frames.
+                if crate::presentsync::latent() && crate::dlssfg::running().is_none() {
+                    crate::presentsync::latent_wait();
+                }
+                presented(p.swap_chain.Present(present_interval(), present_flags()));
+                crate::presentsync::after_present(&p.swap_chain);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -13103,6 +13142,7 @@ impl Host {
                 )
             });
             TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            crate::presentsync::decide_waitable();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13139,6 +13179,7 @@ impl Host {
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            crate::presentsync::swap_chain_made(&swap_chain, hwnd);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -13486,6 +13527,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -13543,6 +13585,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -13595,6 +13638,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -13647,6 +13691,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -13676,7 +13721,16 @@ impl Host {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
+                // `LARP_FEED_DIRECT=1`: the fed heap in the card's memory the
+                // CPU maps (`crate::heapfeed::direct`).
+                Type: if matches!(pool, Pool::FedHeap)
+                    && crate::heapfeed::direct_wanted()
+                    && crate::hostcaps::of(&self.device).upload_heaps
+                {
+                    D3D12_HEAP_TYPE_GPU_UPLOAD
+                } else {
+                    D3D12_HEAP_TYPE_DEFAULT
+                },
                 ..Default::default()
             },
             Alignment: 0,
@@ -13693,6 +13747,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -14090,4 +14145,13 @@ fn mirror_all(mirrors: &[u64]) {
             crate::descriptor::mirror_now(handle);
         }
     });
+}
+
+/// `LARP_QUEUE_PRIORITY=high`: the graphics and copy host queues made at
+/// `D3D12_COMMAND_QUEUE_PRIORITY_HIGH` (normal otherwise), for the OS
+/// scheduler to start their submissions sooner.
+fn queue_priority() -> i32 {
+    let high = std::env::var("LARP_QUEUE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"));
+    tracing::info!(high, "host queues: priority (LARP_QUEUE_PRIORITY)");
+    if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 }
 }

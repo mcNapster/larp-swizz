@@ -5,7 +5,7 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -18,13 +18,49 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
+/// The choice of the settings file and F10 (`hdr`; `LARP_HDR` wins over it, as the settings
+/// give it): 0 none given, 1 off, 2 on. Read once, at the first question; a change after it is
+/// kept for the next start (the title asks for its HDR mode once, at its start).
+static ASKED: AtomicU8 = AtomicU8::new(0);
+/// What [`hdr_enabled`] settled on, once asked: 1 off, 2 on.
+static SETTLED: AtomicU8 = AtomicU8::new(0);
+
+/// The settings' choice (F10's HDR row): `None` its default (off).
+pub fn ask(on: Option<bool>) {
+    ASKED.store(match on { Some(true) => 2, Some(false) => 1, None => 0 }, Ordering::Relaxed);
+}
+
+/// Whether HDR10 output was opted in: `LARP_HDR=1`, or the settings' HDR row on.
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        let env = std::env::var_os("LARP_HDR").or_else(|| std::env::var_os("DARNER_HDR"));
+        let on = match env {
+            Some(v) => v == "1" || v.eq_ignore_ascii_case("on"),
+            None => ASKED.load(Ordering::Relaxed) == 2,
+        };
+        SETTLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
     })
+}
+
+/// A line for F10's HDR row.
+pub fn status() -> String {
+    let settled = SETTLED.load(Ordering::Relaxed);
+    let asked = ASKED.load(Ordering::Relaxed);
+    let now = match settled {
+        0 => return String::new(),
+        2 if hdr_active() => "HDR10 now".to_string(),
+        2 if display_info().is_none() => "on, but Windows HDR is off: SDR now (turn on Use HDR in Windows display settings)".to_string(),
+        2 => "on, SDR now (the game's picture is not 10-bit)".to_string(),
+        _ => "SDR now".to_string(),
+    };
+    let wanted = if asked == 2 { 2 } else { 1 };
+    if std::env::var_os("LARP_HDR").is_none() && wanted != settled {
+        format!("{now}; the change takes effect at the next start")
+    } else {
+        now
+    }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).

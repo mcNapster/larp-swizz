@@ -674,7 +674,12 @@ fn shadow_replacement_left_out(force: Option<&str>, version: Option<u32>) -> boo
     match force.map(str::trim) {
         Some("1") => false,
         Some("0") => true,
-        _ => version.is_some_and(|v| (61600..61700).contains(&v)),
+        // Left out on every card by default (SFL-Larp's hair fix): the translated
+        // program lights hair, cliffs and water as the game does; the replacement is darker.
+        _ => {
+            let _ = version;
+            true
+        }
     }
 }
 
@@ -686,11 +691,11 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         let version = crate::host::host().and_then(|h| h.nvidia_driver_version());
         let force = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
         if shadow_replacement_left_out(force.as_deref(), version) {
-            tracing::warn!(
+            tracing::info!(
                 hash,
                 driver = ?version,
-                "shader replacement left out: NVIDIA 616.x drivers run out of memory compiling it (gamingwithhomie/larp \
-                 #249); the translation is used (LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
+                "sun-shadow replacement left out (hair and lighting as the game draws them; also avoids the 616.x \
+                 driver memory blow-up, gamingwithhomie/larp #249); LARP_NVIDIA_SHADOW_REPLACE=1 keeps it"
             );
             return None;
         }
@@ -945,9 +950,9 @@ mod tests {
         assert_eq!(nvidia_version(umd(16, 1742)), 61742);
         assert!(shadow_replacement_left_out(None, Some(61656)));
         assert!(shadow_replacement_left_out(None, Some(61664)));
-        assert!(!shadow_replacement_left_out(None, Some(61742)));
-        assert!(!shadow_replacement_left_out(None, Some(62147)));
-        assert!(!shadow_replacement_left_out(None, None));
+        assert!(shadow_replacement_left_out(None, Some(61742)));
+        assert!(shadow_replacement_left_out(None, Some(62147)));
+        assert!(shadow_replacement_left_out(None, None));
         assert!(!shadow_replacement_left_out(Some("1"), Some(61664)));
         assert!(shadow_replacement_left_out(Some(" 0"), None));
     }

@@ -2,4 +2,7 @@ target/
 
 # Local backups and built launchers
 *.before-*
-swizz-launcher/*.exe
+swizz-launcher/bin/
+swizz-launcher/obj/
+swizz-launcher/out/
+*.orig

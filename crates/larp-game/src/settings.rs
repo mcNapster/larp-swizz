@@ -50,6 +50,8 @@ pub enum Target {
     MfgUnlock,
     /// MFG Unlocker, loaded at the start from `binmfg` (`larp_gpu::mfg_unlocker`): 0 off, 1 on; default on where it is there.
     MfgUnlocker,
+    /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on; read at the start.
+    Hdr,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -78,6 +80,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::MfgUnlock => Some("off"),
             Target::MfgUnlocker => Some("on where bin/mfg/MFGUnlocker.dll is there"),
+            Target::Hdr => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
         }
@@ -97,6 +100,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::MfgUnlock
             | Target::MfgUnlocker
+            | Target::Hdr
             | Target::TextureDetail
             | Target::FirstPerson => false,
         }
@@ -402,6 +406,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_MFG_UNLOCKER"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR (next start)",
+        about: "HDR10 output: the game's own HDR picture, in PQ and BT.2020, on an HDR screen. Windows must have Use HDR on for this screen (Settings, Display); with it off the game stays SDR. The game asks once at its start, so a change here takes effect at the next start. Peak brightness comes from the screen (LARP_HDR_MAX_NITS sets it), menus at LARP_HDR_PAPER_WHITE nits (150).",
+        target: Target::Hdr,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR"),
     },
     Setting {
         key: "reflex",

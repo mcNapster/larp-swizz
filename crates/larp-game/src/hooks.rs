@@ -1315,6 +1315,9 @@ pub struct Hooks {
 #[derive(Debug, Clone, Copy)]
 pub struct Weather {
     pub overtime_persist_patch: Load,
+    /// The rain fix's byte check (nothing written): the force-weather routine's stores of the
+    /// script transition pair (larp-dilih 1.3 playtest, via Golden Hour).
+    pub rain_check: Load,
     pub clear_weather_persist: Function,
     pub reset_weather_overrides: Function,
     pub find_weather_in_season: Function,
@@ -1383,6 +1386,11 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// The weather types' count (u32) and their records (0x38 bytes each:
+    /// the precipitation preset at +0x28, the kind record at +0x30 whose
+    /// first u32 is the kind's name hash), for the rain fix.
+    pub weather_type_count: usize,
+    pub weather_types_ptr: usize,
 }
 
 /// The title's fence wait and its default comparison helper (larpcity/larp #4477).
@@ -1461,6 +1469,16 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
             rip_relative: &[],
         },
+        // mov [rip + 0x087D5432], ecx; mov [rip + 0x087D5430], edx; vmovss [rip + 0x087D542C], xmm2
+        // (script_trans_prev, script_trans_next and the float after them): the force-weather routine.
+        rain_check: Load {
+            rva: 0x237_0DB0,
+            old: &[
+                0x89, 0x0D, 0x32, 0x54, 0x7D, 0x08, 0x89, 0x15, 0x30, 0x54, 0x7D, 0x08, 0xC5, 0xFA, 0x11, 0x15, 0x2C,
+                0x54, 0x7D, 0x08,
+            ],
+            new: &[],
+        },
         calls: WeatherCalls {
             lock_mutex: 0x000_4B40,
             unlock_mutex: 0x4D9_DAB0,
@@ -1511,6 +1529,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            weather_type_count: 0xAB4_5E80,
+            weather_types_ptr: 0xAB4_5EB8,
         },
         story_stages: [
             (0x9817_5B29, 3, 0),

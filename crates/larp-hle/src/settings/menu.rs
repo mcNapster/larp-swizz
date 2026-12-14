@@ -12,6 +12,8 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, share, state};
 
+mod controls_page;
+
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
 pub const DOWN: u32 = 2;
@@ -30,7 +32,7 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+const COLUMNS: u16 = 84;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
@@ -59,13 +61,32 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     note: Option<String>,
+    /// The Controls page waiting for a key: the row, whether the key is
+    /// added to the row's keys (else it replaces them), and whether every
+    /// key has been let go since (the key that started it).
+    capture: Option<(usize, bool, bool)>,
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
-/// The pages: the options' two, then Share (export and import, `share`).
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "Untested", "Share"];
-const PAGE_COUNT: usize = 3;
+/// The pages: the options' two, then Share (export and import, `share`),
+/// then Larp Swizz's (`crate::swizz::pages`).
+const PAGE_COUNT: usize = 4 + SWIZZ_PAGES.len();
 const SHARE: usize = 2;
+/// The keys of bindings.ini, changed here (`controls_page`).
+const CONTROLS: usize = 3;
+/// The first of the Larp Swizz pages.
+const SWIZZ: usize = 4;
+use crate::swizz::pages::{self as swizz, Kind, PAGES as SWIZZ_PAGES};
+
+fn page_name(page: usize) -> &'static str {
+    match page {
+        0 => "Picture",
+        1 => "Untested",
+        2 => "Share",
+        3 => "Controls",
+        p => SWIZZ_PAGES[p - SWIZZ].name,
+    }
+}
 /// The Share page's rows.
 const SHARE_ROWS: [(&str, &str); 2] = [
     ("Export settings", "Writes this menu's options and your bindings.ini keys to larp-settings-export.ini beside settings.ini, to share. Nothing machine-specific: no resolution, no RTX 40 options."),
@@ -100,6 +121,17 @@ pub fn input(held: u32, anything: bool) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    if s.menu.open && s.menu.capture.is_some() {
+        s.menu.held = held;
+        if controls_page::capture_poll(s) {
+            show(s);
+        }
+        return true;
+    }
+    if s.menu.open && s.menu.page == CONTROLS && controls_page::side_keys(s) {
+        show(s);
+        return true;
+    }
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -156,6 +188,7 @@ fn close(s: &mut State) {
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
+    s.menu.capture = None;
     s.menu.swallow = true;
     overlay::hide();
 }
@@ -250,6 +283,14 @@ fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == SHARE {
         act_on_share(s, act);
+        return;
+    }
+    if page == CONTROLS {
+        controls_page::act(s, act);
+        return;
+    }
+    if page >= SWIZZ {
+        act_on_swizz(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -384,9 +425,33 @@ fn when_text(when: When) -> (&'static str, Tone) {
 /// The panel for the menu as it stands, shown from the next present.
 /// The title row: the menu's name and its pages, `page` marked.
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 38;
-    for (i, name) in PAGE_NAMES.iter().enumerate() {
+    let mut title = vec![span(1, "Larp Swizz", Tone::Heading)];
+    let mut column = 13;
+    // The pages that fit beside the title, the current one among them.
+    let width = |i: usize| page_name(i).len() as u16 + 4;
+    let room = COLUMNS - 13 - 4;
+    let (mut first, mut last) = (page, page);
+    let mut used = width(page);
+    loop {
+        let grew_right = last + 1 < PAGE_COUNT && used + width(last + 1) <= room;
+        if grew_right {
+            last += 1;
+            used += width(last);
+        }
+        let grew_left = first > 0 && used + width(first - 1) <= room;
+        if grew_left {
+            first -= 1;
+            used += width(first);
+        }
+        if !grew_right && !grew_left {
+            break;
+        }
+    }
+    if first > 0 {
+        title.push(span(column, "<", Tone::Dim));
+        column += 2;
+    }
+    for (i, name) in (first..=last).map(|i| (i, page_name(i))) {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -396,6 +461,9 @@ fn title_row(page: usize) -> Row {
         let width = text.len() as u16 + 2;
         title.push(span(column, text, tone));
         column += width;
+    }
+    if last + 1 < PAGE_COUNT {
+        title.push(span(column, ">", Tone::Dim));
     }
     row(Band::Title, title)
 }
@@ -437,10 +505,25 @@ fn show_share(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+/// Redraws the menu if it is open (from `crate::settings::refresh`).
+pub(super) fn refresh(s: &State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+
 fn show(s: &State) {
     let page = s.menu.page;
     if page == SHARE {
         show_share(s);
+        return;
+    }
+    if page == CONTROLS {
+        controls_page::show(s);
+        return;
+    }
+    if page >= SWIZZ {
+        show_swizz(s);
         return;
     }
     let list = on_page(s, page);
@@ -558,4 +641,121 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+/// A Larp Swizz page's actions: Up/Down move, A toggles a switch, opens a
+/// list's choices (Left/Right or Up/Down choose, A sets, B cancels) or
+/// runs an action; Left/Right change page.
+fn act_on_swizz(s: &mut State, act: u32) {
+    let page = s.menu.page;
+    let items = SWIZZ_PAGES[page - SWIZZ].items;
+    let at = s.menu.cursor[page].min(items.len() - 1);
+    let item = &items[at];
+    if let Some(e) = s.menu.edit {
+        let n = match item.kind {
+            Kind::List(c) => c.len(),
+            _ => 2,
+        };
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            swizz::set(item.key, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if act & (UP | DOWN) != 0 {
+        swizz::clear_note();
+    }
+    if act & UP != 0 {
+        s.menu.cursor[page] = (at + items.len() - 1) % items.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[page] = (at + 1) % items.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        match item.kind {
+            Kind::Toggle => swizz::set(item.key, 1 - swizz::get(item.key).min(1)),
+            Kind::List(_) => s.menu.edit = Some(swizz::get(item.key)),
+            Kind::Action => swizz::run(item.key),
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    let page = s.menu.page;
+    if page >= SWIZZ {
+        let at = s.menu.cursor[page];
+        let top = &mut s.menu.top[page];
+        if at < *top {
+            *top = at;
+        } else if at >= *top + VISIBLE {
+            *top = at + 1 - VISIBLE;
+        }
+    }
+}
+
+fn show_swizz(s: &State) {
+    let page = s.menu.page;
+    let def = &SWIZZ_PAGES[page - SWIZZ];
+    let items = def.items;
+    let at = s.menu.cursor[page].min(items.len() - 1);
+    let top = s.menu.top[page];
+    let mut rows = vec![
+        title_row(page),
+        row(
+            Band::Plain,
+            vec![span(1, def.about, Tone::Dim), span(WHEN_AT + 6, format!("{}/{}", at + 1, items.len()), Tone::Dim)],
+        ),
+        rule(),
+    ];
+    for slot in 0..VISIBLE {
+        let Some(item) = items.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let mut spans = vec![span(LABEL_AT, item.label, if selected { Tone::Heading } else { Tone::Text })];
+        let value = swizz::get(item.key);
+        match (&item.kind, s.menu.edit.filter(|_| selected)) {
+            (Kind::Action, _) => spans.push(span(VALUE_AT, "run", Tone::Dim)),
+            (_, Some(e)) => spans.push(span(VALUE_AT, format!("< {} >", swizz::text_of(item.key, e)), Tone::Value)),
+            (Kind::Toggle, None) => spans.push(span(VALUE_AT, swizz::text_of(item.key, value), if value == 1 { Tone::Now } else { Tone::Value })),
+            (Kind::List(_), None) => spans.push(span(VALUE_AT, swizz::text_of(item.key, value), if value != 0 { Tone::Now } else { Tone::Value })),
+        }
+        if !matches!(item.kind, Kind::Action) {
+            if item.key.starts_with("no_") {
+                spans.push(span(WHEN_AT, "next start", Tone::Later));
+            } else {
+                spans.push(span(WHEN_AT, "now", Tone::Now));
+            }
+        }
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let mut about = wrap(items[at].about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS + EFFECT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS + EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let status = if crate::swizz::natives::ready() {
+        String::new()
+    } else {
+        "The game's natives are not bound this run: these pages change nothing (see play.log).".to_owned()
+    };
+    rows.push(row(Band::Plain, vec![span(1, swizz::note().unwrap_or(status), Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else {
+        "Up/Down move   Left/Right page   A/Enter change or run   B/Esc close   F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
 }

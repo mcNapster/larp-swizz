@@ -133,6 +133,14 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Redraws the menu if it shows (a Larp Swizz action left a line).
+pub fn refresh() {
+    let guard = state();
+    if let Some(s) = guard.as_ref() {
+        menu::refresh(s);
+    }
+}
+
 /// The output size this run gives the title (the environment's, else the
 /// file's), after [`load`]; `None` when the title keeps its saved one.
 pub fn output_size() -> Option<(u32, u32)> {
@@ -215,7 +223,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text.
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // on or off, or the variable's 1 or 0.
-        Target::MfgUnlock | Target::MfgUnlocker => match text.trim() {
+        Target::MfgUnlock | Target::MfgUnlocker | Target::Hdr => match text.trim() {
             "1" => Some(1.0),
             "0" => Some(0.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -273,6 +281,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
+        Target::Hdr => larp_gpu::hdr::ask(value.map(|v| v == 1.0)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -290,6 +299,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
+        Target::Hdr => larp_gpu::hdr::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -461,6 +471,9 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    if let Some(dir) = path.parent() {
+        crate::swizz::pages::load(dir);
+    }
     *state() = Some(State {
         path,
         file,
@@ -626,6 +639,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::MfgUnlock
             | Target::MfgUnlocker
+            | Target::Hdr
             | Target::TextureDetail
             | Target::FirstPerson => None,
         }
@@ -656,6 +670,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::MfgUnlock
             | Target::MfgUnlocker
+            | Target::Hdr
             | Target::TextureDetail
             | Target::FirstPerson => {}
         }

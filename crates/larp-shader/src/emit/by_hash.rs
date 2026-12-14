@@ -58,24 +58,11 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
-/// darkening toward the screen's edges); see the file. Off, they apply to no program, so no
-/// translation and no cache key changes ([`rules_for`] digests what [`code_rules`] gives).
-const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
-
-fn no_vignette() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "1"))
-}
-
-/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`]) for a program's GFX10 code as
-/// stored, on this host, in the table's order: a program may have several, each a stretch of
-/// its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// order: a program may have several, each a stretch of its own.
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
-    let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
     CODE.iter()
-        .chain(opt_in)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -337,6 +324,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -356,6 +351,10 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -373,7 +372,21 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
+        // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
+            .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT
+/// (`LARP_CLASSIFIER_UINT`): off unless asked, see [`lowering_of`].
+fn classifier_uint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CLASSIFIER_UINT").is_some())
 }
 
 thread_local! {
@@ -388,6 +401,8 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -451,41 +466,7 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 }
 
 fn stripped_gone_of(h: u64) -> bool {
-    if tiled_shadow_pairs() && h != TILED_SHADOW_PAIRS_KEEP_STRIPPED && TILED_SHADOW_PAIRS.contains(&h) {
-        return false;
-    }
     STRIPPED_GONE.contains(&h)
-}
-
-/// The tiled shadow programs that `LARP_TILED_SHADOWS=pairs` runs with two console lanes to a
-/// host thread ([`Rule::LanePairs`]) before any other form, as Bellic (2026.12.07, its
-/// `by_hash/whole.rs`) has them. Two reports disagree on which form leaves 16 x 16 blocks in
-/// the shadows on a 32-lane card: the stripped form here (the default) was taken because lane
-/// pairs gave dark blocks on foliage, fences and clothes on an RTX 4080 under Proton
-/// (larp-dilih); Bellic saw the stripped form give "staircase" blocks in local-light shadows
-/// on an RTX 5070 Ti (driver 621.24, its issue #391) and lane pairs remove them. The switch is
-/// for an A/B on the player's own card. Each program's cache key follows the switch
-/// ([`rules_for`]), so flipping it retranslates these programs only.
-const TILED_SHADOW_PAIRS: &[u64] = &[
-    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB
-    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
-    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
-    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
-    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
-    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
-];
-
-/// The one of [`TILED_SHADOW_PAIRS`] that Bellic keeps among the stripped programs too (its
-/// form should lane pairs not translate).
-const TILED_SHADOW_PAIRS_KEEP_STRIPPED: u64 = 0x804b342cb4b9d1e9;
-
-/// [`TILED_SHADOW_PAIRS`] take lane pairs (read once): the default (swizz, 2026-12-08: the form
-/// with clean shadows on an RTX 4090 with the tile classifier's rule left out, `by_hash/whole.rs`);
-/// `LARP_TILED_SHADOWS=stripped` (or anything but `pairs`) gives the stripped form.
-fn tiled_shadow_pairs() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TILED_SHADOWS").map_or(true, |v| v.trim().eq_ignore_ascii_case("pairs")))
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -499,31 +480,7 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
-/// `LARP_RULE_OFF=<hash>[,<hash>...]` (swizz, for A/B tests): the programs named (16 hex
-/// digits, as in the tables) take no whole-program rule ([`WHOLE`], lane pairs): translated
-/// as with no entry. Their cache keys follow ([`rules_for`] reads [`rule_of`]), so naming or
-/// unnaming one retranslates that program only.
-fn rule_off(h: u64) -> bool {
-    static OFF: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    OFF.get_or_init(|| {
-        std::env::var("LARP_RULE_OFF")
-            .map(|v| {
-                v.split(',')
-                    .filter_map(|w| u64::from_str_radix(w.trim().trim_start_matches("0x").replace('_', "").as_str(), 16).ok())
-                    .collect()
-            })
-            .unwrap_or_default()
-    })
-    .contains(&h)
-}
-
 fn rule_of(h: u64) -> Option<Rule> {
-    if rule_off(h) {
-        return None;
-    }
-    if tiled_shadow_pairs() && TILED_SHADOW_PAIRS.contains(&h) {
-        return Some(Rule::LanePairs);
-    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -589,8 +546,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, uint_buffer,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -604,6 +563,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -616,15 +585,24 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
-    // the post effects left out (`strips`: LARP_NO_DOF and the others), by what they change
-    let strips = program.as_ref().map(super::strips::patches).unwrap_or_default();
-    if !strips.is_empty() {
-        f.u64(8);
-        f.list(&strips, |f, &(at, word)| {
-            f.usize(at);
-            f.u32(word);
-        });
-        any = true;
+    // (larp-swizz) our screen strips (LARP_NO_DOF and the others) and the wave32 tile-list
+    // patch, by what they change
+    if let Some(p) = program.as_ref() {
+        let strips = super::strips::patches(p);
+        if !strips.is_empty() {
+            f.u64(9);
+            f.list(&strips, |f, &(at, word)| {
+                f.usize(at);
+                f.u32(word);
+            });
+            any = true;
+        }
+        let mut code = p.code.clone();
+        crate::tile_alloc::patch_on(p.stage, p.wave64, &mut code);
+        if code != p.code {
+            f.u64(10);
+            any = true;
+        }
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -677,41 +655,112 @@ impl Feed {
 }
 
 #[cfg(test)]
-mod tests {
+mod loops_open_tests {
     use super::*;
 
-    /// No program has two whole-program rules or two idle-LDS entries (DelusionFix 1.5.2).
+    /// The nine tiled shadow programs that leave the cautious stall guard out.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    /// CS_TV_Tiled, the water program the cautious guard was written for.
+    const WATER: u64 = 0x5dc3b25986622949;
+
     #[test]
-    fn wave_rules_and_idle_lds_tables_have_unique_hashes() {
-        for hashes in [WHOLE.iter().map(|entry| entry.0).collect::<Vec<_>>(), IDLE_LDS_READS.to_vec()] {
-            let mut seen = std::collections::HashSet::new();
-            for hash in hashes {
-                assert!(seen.insert(hash), "duplicate lowering rule for {hash:016x}");
-            }
+    fn the_table_holds_the_nine_shadow_programs_and_nothing_else() {
+        let mut table = LOOPS_OPEN.to_vec();
+        table.sort_unstable();
+        let mut shadows = SHADOWS.to_vec();
+        shadows.sort_unstable();
+        assert_eq!(table, shadows);
+    }
+
+    #[test]
+    fn every_shadow_program_is_also_stripped_gone() {
+        // The table only narrows STRIPPED_GONE: a program outside it never reaches the guard.
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
 
-    /// Each [`NO_VIGNETTE`] entry turns one `s_cmp_eq_u32 s11, 0` into `s_cmp_eq_u32 0, 0`, a
-    /// compare that always sets SCC, in a program no [`CODE`] entry touches.
     #[test]
-    fn no_vignette_only_makes_the_strength_test_pass() {
-        // (An `s_endpgm` after it, as a program ends.)
-        let decode = |w: u32| {
-            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
-            crate::gfx10::decode(&code).expect("decodes").remove(0)
-        };
-        let title = decode(0xBF06_800B); // s_cmp_eq_u32 s11, 0
-        assert_eq!(title.name(), Some("s_cmp_eq_u32"));
-        for (i, r) in NO_VIGNETTE.iter().enumerate() {
-            assert_eq!((r.to - r.from, r.words.len()), (4, 1));
-            assert_eq!(r.from % 4, 0);
-            assert!(r.to <= r.len);
-            let ours = decode(r.words[0]);
-            assert_eq!((ours.encoding, ours.opcode), (title.encoding, title.opcode));
-            assert_eq!(r.words[0] & 0xFFFF, 0x8080, "both operands the inline constant 0");
-            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
-            assert!(!NO_VIGNETTE[..i].iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
+    fn the_water_program_keeps_the_cautious_guard() {
+        // It is stripped like the shadows, so only this table keeps the guard on for it.
+        assert!(stripped_gone_of(WATER));
+        assert!(!LOOPS_OPEN.contains(&WATER));
+    }
+
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 14] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
-        assert_eq!(NO_VIGNETTE.len(), 12);
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    #[test]
+    fn tiled_shadows_keep_distinct_routes_and_guarded_fallbacks() {
+        let paired = [
+            0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27,
+            0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
+            0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
+            0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
+        ];
+        for h in paired {
+            assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
+        // The six #432 routes, plus the translated fallback for plain Cascades.
+        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
+                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
+                  0x191ecaed66eea3b1] {
+            assert_eq!(super::rule_of(h), None, "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
+        }
     }
 }

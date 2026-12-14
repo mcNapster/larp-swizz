@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod presentsync;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -56,6 +57,8 @@ pub mod dlssfg;
 mod gbuffer;
 mod reactive_trace;
 mod reactive;
+pub mod framewarp;
+pub use reactive::set_smoke;
 mod rrdecode;
 pub mod mfg_unlock;
 pub mod mfg_unlocker;
@@ -72,6 +75,10 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 mod cpusample;
 pub mod descriptor;
 pub mod device;
@@ -119,6 +126,7 @@ pub mod skodar;
 pub mod streamline;
 pub mod vendor;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;

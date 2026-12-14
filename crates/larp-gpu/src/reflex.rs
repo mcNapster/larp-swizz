@@ -218,11 +218,29 @@ enum Backend {
     Skodar,
 }
 
+/// Whether the mode was last given to Skodar's Streamline ([`skodar_now`]).
+static GIVEN_SKODAR: AtomicBool = AtomicBool::new(false);
+
+/// Whether Reflex goes through Skodar's Streamline: only while its frame
+/// generation runs. Without it, Skodar's Reflex (its PCL markers with no
+/// frames of its own) slept the update thread far longer than the driver's
+/// does and left the card without work; the driver's own Reflex is VODKA's.
+/// `LARP_REFLEX_SKODAR=always` keeps the old routing.
+fn skodar_now() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    let always = *ALWAYS.get_or_init(|| std::env::var("LARP_REFLEX_SKODAR").is_ok_and(|v| v.trim() == "always"));
+    crate::skodar::reflex_ready()
+        && (always || crate::dlssfg::running() == Some(crate::dlssfg::Generator::Skodar))
+}
+
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = WANTED.load(Relaxed);
-    if GIVEN.load(Relaxed) != wanted || LIMIT_GIVEN.load(Relaxed) != wanted_limit() {
+    if GIVEN.load(Relaxed) != wanted
+        || LIMIT_GIVEN.load(Relaxed) != wanted_limit()
+        || GIVEN_SKODAR.load(Relaxed) != skodar_now()
+    {
         give(wanted);
     }
     if !ACTIVE.load(Relaxed) {
@@ -231,7 +249,7 @@ fn api() -> Option<Backend> {
     if crate::streamline::active() {
         return Some(Backend::Streamline);
     }
-    if crate::skodar::reflex_ready() {
+    if GIVEN_SKODAR.load(Relaxed) {
         return Some(Backend::Skodar);
     }
     API.get()?.as_ref().ok().map(Backend::Nvapi)
@@ -251,8 +269,31 @@ fn give(wanted: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let limit = wanted_limit();
-    if GIVEN.load(Relaxed) == wanted && LIMIT_GIVEN.load(Relaxed) == limit {
+    let skodar = skodar_now();
+    if GIVEN.load(Relaxed) == wanted && LIMIT_GIVEN.load(Relaxed) == limit && GIVEN_SKODAR.load(Relaxed) == skodar {
         return;
+    }
+    if GIVEN_SKODAR.swap(skodar, Relaxed) != skodar {
+        if skodar {
+            // The driver's own mode off: Skodar's Streamline paces from here.
+            if let Some(Ok(api)) = API.get() {
+                let mut mode = SleepMode {
+                    version: version::<SleepMode>(),
+                    low_latency: 0,
+                    boost: 0,
+                    minimum_interval_us: 0,
+                    use_markers: 0,
+                    use_min_queue_time: 0,
+                    reserved: [0; 30],
+                };
+                // SAFETY: the host device and a structure of the version it names.
+                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+            }
+        } else if crate::skodar::reflex_ready() {
+            // Frame generation stopped: Skodar's Streamline off, the driver's own Reflex from here.
+            crate::skodar::reflex_mode(0, 0);
+        }
+        tracing::info!(skodar, "Reflex: paced by {}", if skodar { "Skodar's Streamline (its frame generation runs)" } else { "the driver (no Skodar frame generation)" });
     }
     if LIMIT_GIVEN.swap(limit, Relaxed) != limit {
         tracing::info!(
@@ -280,7 +321,7 @@ fn give(wanted: u8) {
         GIVEN.store(wanted, Relaxed);
         return;
     }
-    if crate::skodar::reflex_ready() {
+    if skodar {
         // Through Skodar's Streamline, whose frame generation sees only its
         // own sleep and markers: given with the mode off too.
         let status = crate::skodar::reflex_mode(u32::from(wanted), limit);
@@ -518,13 +559,31 @@ mod sleep_tests {
     }
 }
 
+/// Whether the sleep goes through Skodar's Streamline while its frame
+/// generation runs. Off by default: measured at 3x, its sleep held the game
+/// to 47 fps with uneven presents (frame to frame 1.2 ms median, 3.5 ms at
+/// the 95th percentile), and without it 49 to 53 fps with even ones (0.0 and
+/// 0.2 ms), its markers still given; the cost is the queue Reflex would trim
+/// (some latency). `LARP_REFLEX_SKODAR_SLEEP=1` gives it back.
+fn skodar_sleep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_REFLEX_SKODAR_SLEEP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        tracing::info!(on, "Reflex: Skodar's sleep while its frame generation runs (LARP_REFLEX_SKODAR_SLEEP)");
+        on
+    })
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    // The waitable swap chain (`crate::presentsync`, LARP_MAX_FRAME_LATENCY), before the frame starts.
+    crate::presentsync::frame_begin();
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
     let frame = number();
-    if sleep_enabled() {
+    if sleep_enabled() && (!matches!(api, Backend::Skodar) || skodar_sleep()) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let slept_ok = match api {

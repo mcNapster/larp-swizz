@@ -61,6 +61,26 @@ static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
+/// The look just run was a second camera's, given the first's counts.
+static SECOND: AtomicBool = AtomicBool::new(false);
+/// The last look's zoom scales (x high, y low, f32 bits), for Frame Warp's
+/// pending counts.
+static LAST_ZOOM: AtomicU64 = AtomicU64::new(0x3f80_0000_3f80_0000);
+
+/// (swizz) Frame Warp: the heading and pitch, in radians, the counts not yet
+/// taken by a look will add (as the look would add them now).
+pub fn pending_turn() -> (f32, f32) {
+    if !CAPTURED.load(Ordering::Relaxed) || DIVERTED.load(Ordering::Relaxed) {
+        return (0.0, 0.0);
+    }
+    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * f32::from_bits(AIM_SCALE_BITS.load(Ordering::Relaxed));
+    let z = LAST_ZOOM.load(Ordering::Relaxed);
+    let (sx, sy) = (f32::from_bits((z >> 32) as u32), f32::from_bits(z as u32));
+    let (dx, dy) = (RAW_DX.load(Ordering::Relaxed), RAW_DY.load(Ordering::Relaxed));
+    let dh = -(dx as f32) * sens * sx;
+    let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+    (dh, dp)
+}
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 /// When the look last ran (µs since start), and the block and counts it
 /// took: a second camera blending in within 1.5 ms gets the same counts.
@@ -97,12 +117,21 @@ pub fn install_for(blake3_hex: &str, base: usize) {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
         return;
     }
+    larp_gpu::framewarp::set_pending_source(pending_turn);
     if blake3_hex != BUILD {
         tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
         return;
     }
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
     unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+}
+
+/// Takes a new `AimSensitivity` and `InvertY` while the game runs
+/// (bindings.ini read again).
+pub fn set_aim(sensitivity: Option<f32>, invert_y: bool) {
+    let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
+    SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+    INVERT_Y.store(invert_y, Ordering::Relaxed);
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -163,7 +192,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
     let (dx, dy) = take_delta(block as usize);
+    let second = SECOND.load(Ordering::Relaxed);
     if dx == 0 && dy == 0 {
+        if !second {
+            larp_gpu::framewarp::note_look(0.0, 0.0);
+        }
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -177,6 +210,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
                 if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
             };
             let (sx, sy) = (zoom(0x30), zoom(0x34));
+            LAST_ZOOM.store((u64::from(sx.to_bits()) << 32) | u64::from(sy.to_bits()), Ordering::Relaxed);
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
@@ -185,6 +219,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
             heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
+            if !second {
+                larp_gpu::framewarp::note_look(dh, dp);
+            }
             pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
             // As a pad's look would leave it: the input fresh, now.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
@@ -236,8 +273,11 @@ fn take_delta(block: usize) -> (i32, i32) {
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
+        // A second camera blending in: the same counts, not new ones (Frame Warp counts each once).
+        SECOND.store(true, Ordering::Relaxed);
         return (last_dx, last_dy);
     }
+    SECOND.store(false, Ordering::Relaxed);
     let dx = RAW_DX.swap(0, Ordering::AcqRel);
     let dy = RAW_DY.swap(0, Ordering::AcqRel);
     *latch = (block, now, dx, dy);

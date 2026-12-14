@@ -1,6 +1,6 @@
 diff -ru --strip-trailing-cr a/src/kerosene.h b/src/kerosene.h
---- a/src/kerosene.h	2026-12-11 02:20:52.437863803 -0600
-+++ b/src/kerosene.h	2026-12-11 02:20:52.443129510 -0600
+--- a/src/kerosene.h	2026-12-11 02:50:16.557288852 -0600
++++ b/src/kerosene.h	2026-12-11 02:50:16.564409638 -0600
 @@ -221,7 +221,7 @@
  }  // namespace animals
  namespace npc       { int buildMenu(); void tick(double now); void drawHud(); void reset(); void select(const Ped& p); void reloadScenarios(); }  // select: the inspector's ped; reloadScenarios: addons came or went
@@ -11,8 +11,8 @@ diff -ru --strip-trailing-cr a/src/kerosene.h b/src/kerosene.h
  namespace world     { int buildWorld(); int buildTime(); int buildMission(); void tick(double now); void reset(); void labArea(float r, uint32_t flags); }
  namespace freecam {
 diff -ru --strip-trailing-cr a/src/lab.cpp b/src/lab.cpp
---- a/src/lab.cpp	2026-12-11 02:20:52.443129510 -0600
-+++ b/src/lab.cpp	2026-12-11 02:20:52.446798612 -0600
+--- a/src/lab.cpp	2026-12-11 02:50:16.564409638 -0600
++++ b/src/lab.cpp	2026-12-11 02:50:16.569406813 -0600
 @@ -275,6 +275,18 @@
          else if (cmd == "weather") weather::applyName(arg(1));  // weather NAME: a weather type (id or menu label)
          else if (cmd == "wstate") weather::logState(arg(1).empty() ? "state" : arg(1).c_str());
@@ -33,8 +33,8 @@ diff -ru --strip-trailing-cr a/src/lab.cpp b/src/lab.cpp
          else if (cmd == "wlevel") weather::snowLevelLab(float(atof(arg(1).c_str())));  // wlevel X: only the snow level
          else if (cmd == "date") {  // date DAY MONTH YEAR (month as the game counts it); logs the date before and after
 diff -ru --strip-trailing-cr a/src/ui.cpp b/src/ui.cpp
---- a/src/ui.cpp	2026-12-11 02:20:52.446798612 -0600
-+++ b/src/ui.cpp	2026-12-11 02:20:52.450365512 -0600
+--- a/src/ui.cpp	2026-12-11 02:50:16.569406813 -0600
++++ b/src/ui.cpp	2026-12-11 02:50:16.573385055 -0600
 @@ -479,9 +479,10 @@
  // performance panel) and F10 (its settings menu); GIMZZY's build F2 (lets the mouse go). Read in larp-amd's source,
  // 2026-12-06 (crates/larp-hle/src/modules/gameinput.rs, gameinput/mnk.rs; issue #5). F8 is only taken by larp's
@@ -49,8 +49,8 @@ diff -ru --strip-trailing-cr a/src/ui.cpp b/src/ui.cpp
  
  std::function<void(int)> g_captureDone;
 diff -ru --strip-trailing-cr a/src/weather.cpp b/src/weather.cpp
---- a/src/weather.cpp	2026-12-11 02:20:52.450365512 -0600
-+++ b/src/weather.cpp	2026-12-11 02:20:52.453669269 -0600
+--- a/src/weather.cpp	2026-12-11 02:50:16.573385055 -0600
++++ b/src/weather.cpp	2026-12-11 02:50:16.576844859 -0600
 @@ -460,4 +460,10 @@
      if (++g_reapplied <= 20 || g_reapplied % 100 == 0)
          util::log("weather: kept %s: the game had 0x%08X -> 0x%08X, put back (%d)", kTypes[g_cur].label, prev, next, g_reapplied);
@@ -63,8 +63,8 @@ diff -ru --strip-trailing-cr a/src/weather.cpp b/src/weather.cpp
 +}
  }  // namespace weather
 diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
---- a/src/world.cpp	2026-12-11 02:20:52.453669269 -0600
-+++ b/src/world.cpp	2026-12-11 02:20:52.456811457 -0600
+--- a/src/world.cpp	2026-12-11 02:50:16.576844859 -0600
++++ b/src/world.cpp	2026-12-11 02:52:22.321033375 -0600
 @@ -1,5 +1,7 @@
  // Kerosene - World controls, Time & Weather, Mission.
  #include "kerosene.h"
@@ -73,7 +73,7 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
  
  namespace world {
  namespace {
-@@ -7,6 +9,40 @@
+@@ -7,6 +9,83 @@
  bool g_freeze = false, g_riot = false, g_riotPlayer = false, g_flee = false, g_noCops = false, g_keepClear = false;
  bool g_spareMission = true;
  int g_traffic = 4, g_peds = 4, g_gravity = 0, g_clearR = 1, g_clearWhat = 0;
@@ -107,18 +107,63 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
 +// ---- no car fires ----
 +// Wrecked cars burning (engine and petrol tank fires) made most of the fire and smoke in swizz's heavy-fire tests.
 +// The vehicles around you (and yours) are told not to catch fire, rescanned every second; switched off, those told
-+// are set back. Explosions still happen.
++// are set back. Explosions still happen. Each car also gets a petrol tank that takes no damage (so it can't leak
++// and light) and the fire proof: _SET_ENTITY_DISABLE_FIRE sets bit 0x2 of the entity's proofs component (read in
++// GTA VI 1.0.2.1, b99f876b: the same bit SET_ENTITY_PROOFS' fire proof is, and _GET_ENTITY_PROOFS reports it as
++// 0x2), so flames next to a car don't set it alight. A car that was fire proof already (a script's) stays so.
 +bool g_noCarFires = false;
-+std::vector<Vehicle> g_fireproof;
++struct Fireproofed {
++    Vehicle v;
++    bool wasProof;
++};
++std::vector<Fireproofed> g_fireproof;
 +double g_nextCarFires = 0;
++constexpr uint64_t kGetEntityProofs = 0x05EF7715930F2528ull;  // _GET_ENTITY_PROOFS, not in ViceHook's natives.h
++constexpr int kProofFire = 0x2;
++// ---- no chain explosions ----
++// One car blowing up sets off the cars beside it, and each makes its own fire and smoke. Cars around you (100 m,
++// every second) don't explode from another explosion (SET_VEHICLE_EXPLODES_ON_HIGH_EXPLOSION_DAMAGE false); they
++// still wreck, and still explode from their own damage. Off: set back to true, the game's default.
++bool g_noChain = false;
++std::vector<Vehicle> g_unchained;
++double g_nextChain = 0;
++// ---- wreck cleanup ----
++// Burnt-out wrecks keep smoking, and a long gunfight leaves wrecks and bodies everywhere. Wrecked cars and dead
++// bodies (IS_ENTITY_DEAD) between kWreckNear and kWreckFar of you are removed once they have been off screen
++// (IS_ENTITY_ON_SCREEN false) for the time chosen without a break: turn away and they go, and nothing vanishes
++// in front of you or right beside you. Kept: your current and last vehicle, a vehicle with your people in it, your
++// people, and (with Spare Story Missions on) a story mission's own.
++int g_wreckTime = 0;  // index into kWreckTimes, 0 off
++const int kWreckTimes[] = {0, 5, 10, 20, 30};
++const char* const kWreckNames[] = {"Off", "5 s", "10 s", "20 s", "30 s"};
++constexpr float kWreckNear = 10.f, kWreckFar = 120.f;
++struct Unseen {
++    Entity e;
++    double since;  // off screen since
++};
++std::vector<Unseen> g_wrecks;
++double g_nextWrecks = 0;
++// ---- bullet impact size ----
++// The size of bullet impact effects (dust, sparks, splinters). 0xF0738B2F5AC37282 is in ViceHook's natives.h as
++// SET_SKIDMARK_RANGE_SCALE; read in GTA VI 1.0.2.1 (b99f876b) it is SET_PARTICLE_FX_BULLET_IMPACT_SCALE as in GTA
++// V: a script-owned float (with the owner's thread id beside it, reset to 1.0 when that script ends), followed by
++// the impact LOD range pair, which the bullet impact effect code multiplies into the effect's own scale. Held
++// every second while not Normal, set back to 1.0 once.
++int g_impact = 0;
++const float kImpact[] = {1.0f, 0.75f, 0.5f, 0.25f};
++const char* const kImpactNames[] = {"Normal", "x0.75", "x0.5", "x0.25"};
++constexpr uint64_t kBulletImpactScale = 0xF0738B2F5AC37282ull;
++double g_nextImpact = 0;
  const float kDensity[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
  const char* const kDensityNames[] = {"None", "x0.25", "x0.5", "x0.75", "Normal", "x1.5", "x2"};
  const float kClearR[] = {25.f, 50.f, 100.f, 250.f};
-@@ -223,10 +259,17 @@
+@@ -223,10 +302,25 @@
  std::vector<std::string> names(const T& arr) { return std::vector<std::string>(std::begin(arr), std::end(arr)); }
  }  // namespace
  
 +void carFiresBack();  // below, with the fire limits
++void chainBack();
++void impactBack();
 +
  void reset() {
      unfreezeAll();
@@ -128,11 +173,17 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
 +    g_fireTime = 0;
 +    if (g_noCarFires) carFiresBack();
 +    g_noCarFires = false;
++    if (g_noChain) chainBack();
++    g_noChain = false;
++    g_wreckTime = 0;
++    g_wrecks.clear();
++    if (g_impact) impactBack();
++    g_impact = 0;
 +    g_burning.clear();
      g_traffic = g_peds = 4;  // the density natives are per frame: not calling them hands density back to the game
      if (g_noCops) { g_noCops = false; PED::SET_CREATE_RANDOM_COPS(TRUE); }
      if (g_gravity != 0) { g_gravity = 0; MISC::SET_GRAVITY_LEVEL(0); }
-@@ -268,6 +311,21 @@
+@@ -268,6 +362,35 @@
                "How many new people the game creates (walking, ambient and scenario), held every frame. People already "
                "there stay: use Clear Area. Above Normal the game may cap it.")
          .exp()
@@ -142,9 +193,23 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
 +              "New, not yet confirmed in game: ViceHook.log has a 'world: fire limit' line each time it acts.")
 +        .toggle("No Car Fires", &g_noCarFires,
 +                "Cars around you (100 m, rescanned every second) and yours don't catch fire: no burning engines or "
-+                "petrol tanks, the biggest source of fire and smoke. Explosions still happen. Off: they can burn again. "
-+                "New, not yet confirmed in game: ViceHook.log has 'world: no car fires' lines.",
++                "petrol tanks (the tank takes no damage), and flames next to them don't set them alight. The biggest "
++                "source of fire and smoke. Explosions still happen. Off: they can burn again. ViceHook.log has "
++                "'world: no car fires' lines.",
 +                [] { if (!g_noCarFires) carFiresBack(); })
++        .toggle("No Chain Explosions", &g_noChain,
++                "Cars around you (100 m, every second) don't blow up from another explosion, so one car can't set off "
++                "the row beside it. They still wreck, and still explode from their own damage. Off: back to normal.",
++                [] { if (!g_noChain) chainBack(); })
++        .list("Wreck Cleanup", &g_wreckTime, names(kWreckNames),
++              "Wrecked cars and dead bodies 10 to 120 m from you are removed once they have been off screen this long "
++              "(turn away and they go), with the smoke and fire wrecks keep making: less for the game to run in a long "
++              "fight. Nothing goes while you can see it. Your current and last vehicle, your people and a story "
++              "mission's own are kept. ViceHook.log has 'world: wreck cleanup' lines.")
++        .list("Bullet Impact Size", &g_impact, names(kImpactNames),
++              "Smaller bullet impact effects (dust, sparks, splinters): less to draw in a long gunfight. Normal sets "
++              "the game's own size back.",
++              [] { if (!g_impact) impactBack(); })
 +        .integer("Fire Time Limit", &g_fireTime, 0, 30, 1, "%d s",
 +                 "How long fire and explosions may last, smoke and debris included (0: off). The ground around you "
 +                 "(80 m) is watched in 20 m squares, and a square's fire is put out that long after it first burned: "
@@ -154,7 +219,7 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
          .toggle("Peds Flee From You", &g_flee, "Every ambient ped runs from you (held every frame).")
          .exp()
          .toggle("No Random Police", &g_noCops,
-@@ -343,9 +401,109 @@
+@@ -343,9 +466,200 @@
      return id;
  }
  
@@ -183,9 +248,11 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
 +    util::log("world: fire limit %d: %d fires within %.0f m, %d after", limit, before, kFireReach, n);
 +}
 +
-+void carFires(bool off, const Vehicle& v) {
++void carFires(bool off, const Vehicle& v, bool proof) {
 +    VEHICLE::SET_DISABLE_VEHICLE_ENGINE_FIRES(v, off ? TRUE : FALSE);
 +    VEHICLE::SET_DISABLE_VEHICLE_PETROL_TANK_FIRES(v, off ? TRUE : FALSE);
++    VEHICLE::SET_DISABLE_VEHICLE_PETROL_TANK_DAMAGE(v, off ? TRUE : FALSE);
++    if (proof) ENTITY::_SET_ENTITY_DISABLE_FIRE(v, off ? TRUE : FALSE);
 +}
 +
 +void noCarFires() {
@@ -195,22 +262,87 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
 +    int added = 0;
 +    for (const Vehicle& v : around) {
 +        bool known = false;
-+        for (const Vehicle& f : g_fireproof) known = known || f == v;
++        for (const Fireproofed& f : g_fireproof) known = known || f.v == v;
 +        if (known || !game::exists(v)) continue;
-+        carFires(true, v);
-+        g_fireproof.push_back(v);
++        const bool was = (vh::invoke<int>(kGetEntityProofs, v) & kProofFire) != 0;
++        carFires(true, v, !was);
++        g_fireproof.push_back(Fireproofed{v, was});
 +        ++added;
 +    }
-+    g_fireproof.erase(std::remove_if(g_fireproof.begin(), g_fireproof.end(), [](const Vehicle& e) { return !game::exists(e); }),
++    g_fireproof.erase(std::remove_if(g_fireproof.begin(), g_fireproof.end(), [](const Fireproofed& e) { return !game::exists(e.v); }),
 +                      g_fireproof.end());
 +    if (added) util::log("world: no car fires: %d more vehicle(s), %zu in all", added, g_fireproof.size());
 +}
 +
 +void carFiresBack() {
-+    for (const Vehicle& v : g_fireproof)
-+        if (game::exists(v)) carFires(false, v);
++    for (const Fireproofed& f : g_fireproof)
++        if (game::exists(f.v)) carFires(false, f.v, !f.wasProof);
 +    g_fireproof.clear();
 +}
++
++void noChain() {
++    std::vector<Vehicle> around = gather(100.f, 96, 8).vehs;
++    const Vehicle mine = game::vehicle();
++    if (mine.valid()) around.push_back(mine);
++    int added = 0;
++    for (const Vehicle& v : around) {
++        bool known = false;
++        for (const Vehicle& f : g_unchained) known = known || f == v;
++        if (known || !game::exists(v)) continue;
++        VEHICLE::SET_VEHICLE_EXPLODES_ON_HIGH_EXPLOSION_DAMAGE(v, FALSE);
++        g_unchained.push_back(v);
++        ++added;
++    }
++    g_unchained.erase(std::remove_if(g_unchained.begin(), g_unchained.end(), [](const Vehicle& e) { return !game::exists(e); }),
++                      g_unchained.end());
++    if (added) util::log("world: no chain explosions: %d more vehicle(s), %zu in all", added, g_unchained.size());
++}
++
++void chainBack() {
++    for (const Vehicle& v : g_unchained)
++        if (game::exists(v)) VEHICLE::SET_VEHICLE_EXPLODES_ON_HIGH_EXPLOSION_DAMAGE(v, TRUE);
++    g_unchained.clear();
++}
++
++void wreckCleanup(double now, double after) {
++    const Vehicle mine = game::vehicle();
++    const Vehicle last = PLAYER::GET_PLAYERS_LAST_VEHICLE();
++    const Vector3 c = game::coords(game::me());
++    const Area a = gather(kWreckFar, 160, hopsFor(kWreckFar));
++    std::vector<Entity> dead;
++    for (const Vehicle& v : a.vehs) {
++        if (!game::exists(v) || !ENTITY::IS_ENTITY_DEAD(v) || v == mine || v == last || storyMission(v)) continue;
++        bool carriesYours = false;
++        for (int seat = -1; seat < 3 && !carriesYours; ++seat) {
++            const Ped occ = VEHICLE::GET_PED_IN_VEHICLE_SEAT(v, seat);
++            carriesYours = occ.valid() && game::exists(occ) && yours(occ, mine);
++        }
++        if (!carriesYours) dead.push_back(v);
++    }
++    for (const Ped& p : a.peds)
++        if (game::exists(p) && ENTITY::IS_ENTITY_DEAD(p) && !yours(p, mine) && !storyMission(p) &&
++            !PED::IS_PED_IN_ANY_VEHICLE(p, FALSE, FALSE, FALSE))
++            dead.push_back(p);
++    std::vector<Unseen> next;
++    int removed = 0;
++    for (Entity e : dead) {
++        const float d = game::dist(game::coords(e), c);
++        if (d < kWreckNear || d > kWreckFar || ENTITY::IS_ENTITY_ON_SCREEN(e)) continue;  // its clock starts again
++        double since = now;
++        for (const Unseen& u : g_wrecks)
++            if (u.e == e) since = u.since;
++        if (now - since >= after) {
++            if (game::deleteEntity(e)) ++removed;
++        } else {
++            next.push_back(Unseen{e, since});
++        }
++    }
++    g_wrecks.swap(next);
++    if (removed) util::log("world: wreck cleanup %.0f s: %d removed (%zu dead 10-120 m, %zu waiting)", after, removed,
++                           dead.size(), g_wrecks.size());
++}
++
++void impactBack() { vh::invoke<void>(kBulletImpactScale, 1.0f); }
 +
 +// Fire time limit (see g_fireTime): squares around `c`.
 +void timeFires(Vector3 c, double now, double limit) {
@@ -248,6 +380,17 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
  void tick(double now) {
      Ped me = game::me();
      if (!me.valid()) return;
++    // Research (2026-12-11): during a hitch fire and smoke particles grow into blobs. Whether the game hands its
++    // per-frame update (particles included) one huge time step after a long frame or caps it shows here: every
++    // frame whose game time step (GET_FRAME_TIME) is over 0.1 s is logged, at most one line a second.
++    {
++        static double s_nextLong = 0;
++        const float step = MISC::GET_FRAME_TIME();
++        if (step > 0.1f && now >= s_nextLong) {
++            s_nextLong = now + 1.0;
++            util::log("world: long frame: game time step %.3f s", step);
++        }
++    }
 +    if (g_fireLimit > 0 && now >= g_nextFire) {
 +        g_nextFire = now + 0.5;
 +        limitFires(game::coords(me), kFireLimits[g_fireLimit]);
@@ -255,6 +398,19 @@ diff -ru --strip-trailing-cr a/src/world.cpp b/src/world.cpp
 +    if (g_noCarFires && now >= g_nextCarFires) {
 +        g_nextCarFires = now + 1.0;
 +        noCarFires();
++    }
++    if (g_noChain && now >= g_nextChain) {
++        g_nextChain = now + 1.0;
++        noChain();
++    }
++    if (g_wreckTime == 0 && !g_wrecks.empty()) g_wrecks.clear();
++    if (g_wreckTime > 0 && now >= g_nextWrecks) {
++        g_nextWrecks = now + 1.0;
++        wreckCleanup(now, double(kWreckTimes[g_wreckTime]));
++    }
++    if (g_impact > 0 && now >= g_nextImpact) {
++        g_nextImpact = now + 1.0;
++        vh::invoke<void>(kBulletImpactScale, kImpact[g_impact]);
 +    }
 +    if (g_fireTime == 0 && !g_burning.empty()) g_burning.clear();
 +    if (g_fireTime > 0 && now >= g_nextFireTime) {

@@ -345,3 +345,34 @@ From the "skodar" build (`larp-827d868-skodar`, GPL-3.0-or-later), by Skodar, af
 - Skodar, a third frame generator: NVIDIA DLSS frame generation through Streamline's own swap chain, which shows and
   paces the generated frames (`crates/larp-gpu/src/skodar.rs`, `skodar/abi.rs`; `frame_generator = skodar`, launcher
   "skodar 2x/3x/4x"). Here also larp's RTX 40 multi frame generation unlock applied to Skodar's Streamline.
+
+## Larp Swizz menu (F10 pages, `crates/larp-hle/src/swizz`)
+
+- Native binding by each handler's own id and the per-frame script tick: the method of **ViceHook**
+  by Ethan Aldrich (MIT), rewritten in Rust inside larp. larp detours `GET_GAME_TIMER` (ViceHook
+  keeps `PLAYER_PED_ID`), so both run together.
+- Features: the calls **Kerosene** (MIT, ACDevkit and contributors) makes and tested in game (god
+  mode, wanted level, ragdoll, vehicle repair, densities, clock, clear area, nearby lists), and our
+  own fire work (fire limit, fire time limit, no car fires, no chain explosions, wreck cleanup,
+  bullet impact size, fire guard).
+
+## Larp Swizz 1.2 (2026-12-14)
+
+- **larp-frontier** (cuddlyblanket, GPL-3.0-or-later): the presentation options after Special K (`LARP_VSYNC`,
+  drop late frames, `LARP_LATENT_SYNC`, `LARP_MAX_FRAME_LATENCY`: `crates/larp-gpu/src/presentsync.rs`, adapted);
+  the hair tile shadows title patch (`apps/larp/src/hair.rs`); the static-geometry ray tracing flags that
+  `LARP_RT_FAST_TRACE=3` follows (`crates/larp-gpu/src/rt.rs`).
+- **SFL-Larp** (GPL-3.0-or-later): leaving the sun-shadow replacement out by default for correct hair and lighting
+  (`LARP_NVIDIA_SHADOW_REPLACE=1` keeps it).
+- **VODKA** (GPL-3.0-or-later): its shader translator, merged with ours (translator v2), the zero-copy DLSS
+  sharpen path, card-time labels and native actions on mouse and keyboard.
+- **Golden Hour** (SenorFinn, GPL-3.0-or-later): the HDR plane order at outputs under 4K and the unweighted
+  interface alpha under HDR (`crates/larp-gpu/src/planes.rs`); the rain fix as it carried it.
+- **Rain fix** (`apps/larp/src/weather_dynamic.rs`, `LARP_RAIN_FIX=0` off): from larp-dilih's 1.3 playtest by way
+  of Golden Hour, made after **Universal Rain Fix** by KetcappDev.
+- **Darner** (tyr0nsur, by TrustNo1, GPL-3.0-or-later): the HDR10 output (`crates/larp-gpu/src/hdr.rs`) that the
+  F10 and launcher HDR rows turn on.
+- **Reflex 2 Frame Warp** (`crates/larp-gpu/src/skodar.rs`, `framewarp.rs`) is ours, through NVIDIA Streamline's
+  `sl.latewarp` plugin (NVIDIA's binaries, shipped in `bin/streamline` under `streamline-license.txt`).
+- The launcher's source (`swizz-launcher/`) was recovered from the 1.1 `larpswizz.exe` after its updater's source
+  was lost, and the HDR row added; it builds with the .NET SDK (`dotnet build swizz-launcher -c Release`).

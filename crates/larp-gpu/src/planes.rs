@@ -19,7 +19,8 @@
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! gives the interface first, in 8 bits at 4K, and its 10-bit PQ picture
+//! after it (an output under 4K): [`hdr_order`] puts the picture first.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -40,6 +41,10 @@ cbuffer Place : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    // (swizz) Frame Warp, flags & 4: a direction of the shown camera times
+    // `warp` is the frame's; `tangents` half the field of view's.
+    row_major float3x3 warp;
+    float2 tangents;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -54,9 +59,17 @@ Corner corner(uint i : SV_VertexID) {
 float4 clean(float4 v) { return isfinite(v) ? max(v, 0.0) : 0.0; }
 // The plane at screen position `uv`: stretched over its place, nothing
 // outside it.
+float2 warped(float2 f) {
+    float3 v = float3((f.x * 2.0 - 1.0) * tangents.x, (1.0 - f.y * 2.0) * tangents.y, -1.0);
+    float3 o = mul(v, warp);
+    float d = max(-o.z, 1e-4);
+    return float2(o.x / d / tangents.x * 0.5 + 0.5, 0.5 - o.y / d / tangents.y * 0.5);
+}
 float4 at_plane(float2 uv) {
     float2 f = (uv - place.xy) / (place.zw - place.xy);
     if (any(f < 0.0) || any(f > 1.0)) return 0.0;
+    // The strip a turn uncovers: the edge's pixels (the sampler clamps).
+    if ((flags & 4u) != 0u) f = saturate(warped(f));
     return clean(plane.SampleLevel(stretch, f, 0));
 }
 float3 at_scene(float2 uv) { return clean(scene.SampleLevel(stretch, uv, 0)).rgb; }
@@ -133,6 +146,16 @@ float3 linear_to_pq(float3 nits) {
 float4 grade(float4 col) {
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
+        // (Golden Hour, GPL-3.0) The plane's colours are weighted by its alpha (the blend is
+        // one, one minus alpha): the curves below take the colour itself, so it is unweighted
+        // first and weighted again after. Curved as it was, a faint edge came out far too bright
+        // (a white edge at 0.2 alpha over 300 nits gave about 900). Where alpha is about 0 the
+        // colour is light added as it is.
+        float weight = col.a;
+        bool weighted = weight > (1.0 / 512.0);
+        if (weighted) {
+            col.rgb = col.rgb / weight;
+        }
         float3 lin709 = pow(saturate(col.rgb), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
@@ -140,6 +163,9 @@ float4 grade(float4 col) {
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        if (weighted) {
+            col.rgb *= weight;
+        }
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -198,6 +224,61 @@ pub fn exposure_status() -> String {
     } else {
         format!("Active: {ev:+.2} EV ({:.2}x linear brightness).", ev.exp2())
     }
+}
+
+/// The root constants: place (4), sides, exposure, paper white, flags, the
+/// warp's 3x3 (rows of four words) and its two tangents.
+const CONSTANTS: usize = 22;
+/// (swizz) Frame Warp's constants for the next picture layer drawn ([`record`]).
+static WARP: Mutex<Option<[f32; 11]>> = Mutex::new(None);
+
+/// Draws the next picture layer through Frame Warp's turn (`crate::framewarp`).
+pub(crate) fn set_warp(w: Option<[f32; 11]>) {
+    *WARP.lock().unwrap_or_else(|e| e.into_inner()) = w;
+}
+
+/// The planes in the order they are drawn, and whether the window takes the
+/// first one's size rather than the largest's. Under the title's HDR output
+/// mode with an output size under 4K (2560x1440 on a 1440p screen) the title
+/// gives its interface plane (8 bits, 4K) first and its picture (10 bits, PQ)
+/// after it; drawn in that order, the swap chain took the interface's 8-bit
+/// format and 4K size and the picture was laid over it by its alpha: no HDR,
+/// and a 4K window. Here the picture goes first, the window has its size and
+/// format, and the interface is laid over it as an SDR plane (flags 2 in the
+/// pass: at the HDR menus brightness). `LARP_HDR_PLANE_ORDER=0` keeps the
+/// title's order. Added 2026-12-12.
+pub(crate) fn hdr_order(
+    first: std::sync::Arc<crate::resource::HostTexture>,
+    mut over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+) -> (std::sync::Arc<crate::resource::HostTexture>, Vec<std::sync::Arc<crate::resource::HostTexture>>, bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARP_HDR_PLANE_ORDER").map_or(true, |v| v.trim() != "0"));
+    if !on || over.is_empty() || crate::hdr::display_info().is_none() {
+        return (first, over, false);
+    }
+    // SAFETY: live resources.
+    let format = |t: &crate::resource::HostTexture| unsafe { t.texture.GetDesc() }.Format;
+    let narrow = |f: DXGI_FORMAT| matches!(f.0, 27..=32 | 87 | 90 | 91);
+    let wide = |f: DXGI_FORMAT| matches!(f.0, 23..=25 | 9..=14);
+    if !narrow(format(&first)) {
+        return (first, over, false);
+    }
+    let Some(i) = over.iter().position(|p| wide(format(p))) else {
+        return (first, over, false);
+    };
+    let picture = over.remove(i);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        // SAFETY: live resources.
+        let (p, u) = unsafe { (picture.texture.GetDesc(), first.texture.GetDesc()) };
+        tracing::info!(
+            picture = ?(p.Width, p.Height, p.Format.0),
+            interface = ?(u.Width, u.Height, u.Format.0),
+            "present: HDR planes: the title's 10-bit picture drawn first and the window made at its size, its interface laid over it (said once)"
+        );
+    }
+    over.insert(0, first);
+    (picture, over, true)
 }
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
@@ -290,7 +371,7 @@ impl Pass {
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: CONSTANTS as u32 },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
@@ -449,7 +530,7 @@ pub(crate) fn record(
     let desc = unsafe { plane.GetDesc() };
     let at = place([desc.Width, u64::from(desc.Height)], size);
     let sides = under.is_some() && blend && at != [0.0, 0.0, 1.0, 1.0] && menu_sides();
-    let mut constants = [0u32; 8];
+    let mut constants = [0u32; CONSTANTS];
     for (c, v) in constants.iter_mut().zip(at) {
         *c = v.to_bits();
     }
@@ -481,6 +562,20 @@ pub(crate) fn record(
         constants[5] = exposure_mul.to_bits();
         constants[6] = paper_white.to_bits();
         constants[7] = flags;
+        // (swizz) Frame Warp: the picture layer through the turn not shown yet.
+        if !blend {
+            if let Some(w) = WARP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                constants[7] |= 4;
+                // float3x3 rows padded to four words in a constant buffer.
+                for r in 0..3 {
+                    for c in 0..3 {
+                        constants[8 + r * 4 + c] = w[r * 3 + c].to_bits();
+                    }
+                }
+                constants[20] = w[9].to_bits();
+                constants[21] = w[10].to_bits();
+            }
+        }
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {

@@ -174,8 +174,15 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on, the window has the focus and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
+    if enabled() && MENU_OPEN.load(Relaxed) {
+        MENU_WHEEL.fetch_add(delta, Relaxed);
+        return;
+    }
     if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
         wheel().scroll(delta);
+        if !mouse_locked() {
+            crate::native_actions::note_wheel(delta);
+        }
     }
 }
 
@@ -210,7 +217,86 @@ fn flag(input: &str) -> Option<bool> {
     }
 }
 
+/// (VODKA) The game's own PC actions, wired by `crate::native_actions`:
+/// `NativeActions` (on/off), `WheelWeaponSwitch` (the wheel cycles weapons
+/// on foot and the weapon wheel's items), and a key each for `Headlights`,
+/// `QuickThrow`, `SwitchShoulder`, `Dive` and `VehicleAim` (none: unbound).
+/// The Swizz menu can turn the whole and the wheel on or off over the file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeActionSettings {
+    pub enabled: bool,
+    pub wheel_weapon_switch: bool,
+    pub headlights: u8,
+    pub quick_throw: u8,
+    pub switch_shoulder: u8,
+    pub dive: u8,
+    pub vehicle_aim: u8,
+}
+
+impl Default for NativeActionSettings {
+    /// larp-swizz: on, the wheel and H, X and Ctrl; quick throw (G is Walk)
+    /// and the in-car aim (right click is the handbrake) unbound.
+    fn default() -> Self {
+        Self { enabled: true, wheel_weapon_switch: true, headlights: b'H', quick_throw: 0, switch_shoulder: b'X', dive: 0xA2, vehicle_aim: 0 }
+    }
+}
+
+/// Swizz menu overrides of [`NativeActionSettings`]: 0 as the file says, 1 on, 2 off.
+static NATIVE_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static NATIVE_WHEEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the Swizz menu's overrides (`None`: as bindings.ini says).
+pub(crate) fn set_native_overrides(on: Option<bool>, wheel: Option<bool>) {
+    let code = |v: Option<bool>| match v { None => 0, Some(true) => 1, Some(false) => 2 };
+    NATIVE_ON.store(code(on), Relaxed);
+    NATIVE_WHEEL.store(code(wheel), Relaxed);
+    if wheel == Some(false) || on == Some(false) {
+        crate::native_actions::clear_wheel();
+    }
+}
+
+/// The native actions' settings; `None` while mouse and keyboard is off.
+pub(crate) fn native_action_settings() -> Option<NativeActionSettings> {
+    let mut n = config()?.native_actions;
+    match NATIVE_ON.load(Relaxed) { 1 => n.enabled = true, 2 => n.enabled = false, _ => {} }
+    match NATIVE_WHEEL.load(Relaxed) { 1 => n.wheel_weapon_switch = true, 2 => n.wheel_weapon_switch = false, _ => {} }
+    Some(n)
+}
+
+/// Whether mouse button `vk` (1..=6) is held in the world for the game.
+pub(crate) fn mouse_button_held(vk: u8) -> bool {
+    if !is_mouse_button(vk) || MENU_OPEN.load(Relaxed) || mouse_locked() || crate::mouselook::ui_mode() != UiMode::None {
+        return false;
+    }
+    if SWALLOWED.load(Relaxed) & (1 << vk) != 0 {
+        return false;
+    }
+    // SAFETY: plain Win32 query.
+    latched(vk) || unsafe { GetAsyncKeyState(i32::from(vk)) } < 0
+}
+
+/// F10 is open.
+pub(crate) fn menu_open() -> bool {
+    MENU_OPEN.load(Relaxed)
+}
+
+/// The mouse is let go of (`MouseLock`).
+pub(crate) fn user_unlocked() -> bool {
+    mouse_locked()
+}
+
+/// No forced on-foot mode in larp-swizz.
+pub(crate) fn force_on_foot_mode() -> bool {
+    false
+}
+
+/// The driving layer is on now (the seat as last read).
+pub(crate) fn driving_now() -> bool {
+    DRIVE_WAS.load(Relaxed) || DRIVE_TOGGLED.load(Relaxed)
+}
+
 struct Bindings {
+    native_actions: NativeActionSettings,
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
     sensitivity: f32,
@@ -383,7 +469,7 @@ fn key(name: &str) -> Option<u8> {
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
-    let mut b = Bindings { buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(), sprint_mode: SprintMode::default(), prompts: PromptMode::default(), mouse_lock: Some(0x77), walk: Vec::new(), walk_scale: 0.5, drive: Layer::default(), drive_toggle: Some(0x14), drive_auto: true, fly: Layer::default(), fly_auto: true, fly_mouse: false, left_drag: Vec::new(), right_drag: Vec::new(), drag_range: 400.0, lmb_melee: false, ads: 1.0, aim: AimSettings::default() };
+    let mut b = Bindings { native_actions: NativeActionSettings::default(), buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(), sprint_mode: SprintMode::default(), prompts: PromptMode::default(), mouse_lock: Some(0x77), walk: Vec::new(), walk_scale: 0.5, drive: Layer::default(), drive_toggle: Some(0x14), drive_auto: true, fly: Layer::default(), fly_auto: true, fly_mouse: false, left_drag: Vec::new(), right_drag: Vec::new(), drag_range: 400.0, lmb_melee: false, ads: 1.0, aim: AimSettings::default() };
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -392,6 +478,25 @@ fn parse(file: &str) -> Result<Bindings, String> {
         let err = || format!("line {}: {}", i + 1, line);
         let (out, input) = line.split_once('=').ok_or_else(err)?;
         let out = out.trim();
+        {
+            let unbound = |t: &str| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("none");
+            let one = |t: &str| if unbound(t) { Some(0) } else { key(t) };
+            let n = &mut b.native_actions;
+            let slot = match out.to_ascii_lowercase().as_str() {
+                "nativeactions" => { n.enabled = flag(input).ok_or_else(err)?; continue; }
+                "wheelweaponswitch" => { n.wheel_weapon_switch = flag(input).ok_or_else(err)?; continue; }
+                "headlights" => Some(&mut n.headlights),
+                "quickthrow" => Some(&mut n.quick_throw),
+                "switchshoulder" => Some(&mut n.switch_shoulder),
+                "dive" => Some(&mut n.dive),
+                "vehicleaim" => Some(&mut n.vehicle_aim),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                *slot = one(input).ok_or_else(err)?;
+                continue;
+            }
+        }
         if out.eq_ignore_ascii_case("Sensitivity") {
             b.sensitivity =
                 input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?;
@@ -518,30 +623,150 @@ pub(crate) fn check_bindings(text: &str) -> Result<(), String> {
     parse(text).map(|_| ())
 }
 
-/// The bindings, read once (`LARP_MNK_BINDINGS`); `None`: off.
-fn config() -> Option<&'static Bindings> {
-    static CONFIG: OnceLock<Option<Bindings>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let file = std::env::var_os("LARP_MNK_BINDINGS")?;
-            match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
-                Ok(b) => {
-                    tracing::info!(
-                        file = %std::path::Path::new(&file).display(),
-                        buttons = b.buttons.len(),
-                        sensitivity = b.sensitivity,
-                        sprint = ?b.sprint_mode,
-                        "mouse and keyboard: on, as bindings.ini binds them"
-                    );
-                    Some(b)
-                }
-                Err(e) => {
-                    tracing::warn!("mouse and keyboard: off, bindings.ini does not read: {e}");
-                    None
-                }
+/// The wheel while F10 is open (the Controls page binds it).
+pub(crate) static MENU_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+pub(crate) const WHEEL_UP_KEY: u8 = WHEEL_UP;
+pub(crate) const WHEEL_DOWN_KEY: u8 = WHEEL_DOWN;
+
+/// The name bindings.ini takes for virtual key `vk` ([`key`] reads it back).
+pub(crate) fn key_name(vk: u8) -> String {
+    match vk {
+        b'A'..=b'Z' | b'0'..=b'9' => (vk as char).to_string(),
+        1 => "Mouse1".into(),
+        2 => "Mouse2".into(),
+        4 => "Mouse3".into(),
+        5 => "Mouse4".into(),
+        6 => "Mouse5".into(),
+        WHEEL_UP => "WheelUp".into(),
+        WHEEL_DOWN => "WheelDown".into(),
+        8 => "Backspace".into(),
+        9 => "Tab".into(),
+        13 => "Enter".into(),
+        16 => "Shift".into(),
+        17 => "Ctrl".into(),
+        18 => "Alt".into(),
+        27 => "Esc".into(),
+        32 => "Space".into(),
+        37 => "Left".into(),
+        38 => "Up".into(),
+        39 => "Right".into(),
+        40 => "Down".into(),
+        0x14 => "CapsLock".into(),
+        0x6B => "NumAdd".into(),
+        0x6D => "NumSubtract".into(),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0xA0 => "LShift".into(),
+        0xA2 => "LCtrl".into(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+/// Whether bindings.ini line `line` sets `name` (not a comment).
+fn line_sets(line: &str, name: &str) -> Option<String> {
+    let text = line.split('#').next().unwrap_or("");
+    let (out, input) = text.split_once('=')?;
+    out.trim().eq_ignore_ascii_case(name).then(|| input.trim().to_owned())
+}
+
+/// The keys bindings.ini gives `name` now, as written (lines of the same
+/// name joined); `None` without the file or the name.
+pub(crate) fn binding_text(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(bindings_path()?).ok()?;
+    let found: Vec<String> = text.lines().filter_map(|l| line_sets(l, name)).filter(|v| !v.is_empty()).collect();
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+/// Sets `name = value` in bindings.ini (the first line of that name, the
+/// others of it taken out; a new line at the end without one), and reads
+/// the file again so it plays at once. Refused, the file unchanged, when
+/// larp would not read the result.
+pub(crate) fn set_binding(name: &str, value: &str) -> Result<(), String> {
+    let path = bindings_path().ok_or("no bindings.ini this run")?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let crlf = text.contains("\r\n");
+    let mut out = Vec::new();
+    let mut done = false;
+    for line in text.lines() {
+        if line_sets(line, name).is_some() {
+            if !done {
+                out.push(format!("{name} = {value}"));
+                done = true;
             }
-        })
-        .as_ref()
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    if !done {
+        out.push(format!("{name} = {value}"));
+    }
+    let mut new = out.join(if crlf { "\r\n" } else { "\n" });
+    new.push_str(if crlf { "\r\n" } else { "\n" });
+    parse(&new).map_err(|e| format!("larp would not read it ({e})"))?;
+    let _ = std::fs::copy(&path, path.with_extension("ini.before-menu"));
+    std::fs::write(&path, new).map_err(|e| e.to_string())?;
+    reload()
+}
+
+/// The bindings, read at the first use (`LARP_MNK_BINDINGS`); `None`: off.
+/// [`reload`] reads the file again while the game runs (the Swizz menu's
+/// "Reload bindings.ini"): each reading is kept for the run (a few KB), so a
+/// reference taken before stays good.
+fn config() -> Option<&'static Bindings> {
+    static FIRST: OnceLock<()> = OnceLock::new();
+    FIRST.get_or_init(|| {
+        if let Some(b) = read_bindings(true) {
+            LIVE.store(Box::into_raw(Box::new(b)), Relaxed);
+        }
+    });
+    let at = LIVE.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: set only from a leaked box, never freed.
+    (!at.is_null()).then(|| unsafe { &*at })
+}
+
+static LIVE: std::sync::atomic::AtomicPtr<Bindings> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn read_bindings(first: bool) -> Option<Bindings> {
+    let file = std::env::var_os("LARP_MNK_BINDINGS")?;
+    match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
+        Ok(b) => {
+            tracing::info!(
+                file = %std::path::Path::new(&file).display(),
+                buttons = b.buttons.len(),
+                sensitivity = b.sensitivity,
+                sprint = ?b.sprint_mode,
+                "mouse and keyboard: on, as bindings.ini binds them{}",
+                if first { "" } else { " (read again)" }
+            );
+            Some(b)
+        }
+        Err(e) => {
+            tracing::warn!("mouse and keyboard: {} bindings.ini does not read: {e}", if first { "off," } else { "kept as before," });
+            None
+        }
+    }
+}
+
+/// Reads bindings.ini again while the game runs: Ok with what changed
+/// takes effect at once (keys, sensitivity, native actions), Err with the
+/// line refused (the bindings stay as they were). Mouse and keyboard must
+/// have been on at the start.
+pub(crate) fn reload() -> Result<(), String> {
+    if config().is_none() {
+        return Err("mouse and keyboard is off (no bindings.ini at the start)".into());
+    }
+    let file = std::env::var_os("LARP_MNK_BINDINGS").ok_or("no LARP_MNK_BINDINGS")?;
+    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    let b = parse(&text)?;
+    LIVE.store(Box::into_raw(Box::new(b)), std::sync::atomic::Ordering::Release);
+    forget_buttons();
+    *wheel() = Wheel::default();
+    crate::native_actions::clear_wheel();
+    if let Some(aim) = aim_settings() {
+        crate::mouselook::set_aim(aim.sensitivity, aim.invert_y);
+    }
+    tracing::info!("mouse and keyboard: bindings.ini read again");
+    Ok(())
 }
 
 pub(crate) fn enabled() -> bool {
@@ -751,6 +976,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     if ui != UiMode::None && !was_ui {
         forget_buttons();
         *wheel() = Wheel::default();
+        crate::native_actions::clear_wheel();
     } else if ui == UiMode::None && was_ui {
         SWALLOWED.store(physical, Relaxed);
         forget_buttons();
@@ -987,6 +1213,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         let locked = !MOUSE_LOCKED.fetch_xor(true, Relaxed);
         forget_buttons();
         *wheel() = Wheel::default();
+        crate::native_actions::clear_wheel();
         if locked {
             crate::mouselook::set_captured(hwnd, false);
         }

@@ -1067,8 +1067,9 @@ extern "system" fn present(
                     .flatten()
             })
             .collect();
+        let (texture, over, first_sized) = crate::planes::hdr_order(texture, over);
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(&texture, &over, frame, first_sized);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);

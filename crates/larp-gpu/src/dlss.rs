@@ -1529,6 +1529,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             None
         };
         let mask_host = mask_host.or_else(|| own_mask.as_ref().map(ID3D12Resource::as_raw));
+        // (swizz) The smoke fade: the colour with its see-through draws thinned
+        // (`crate::reactive::fade`), handed over instead where made.
+        let faded = input_resource(list, title_color).and_then(|now| {
+            crate::reactive::fade(list, now, input_resource(list, title_depth), render, planes, depth_inverted)
+        });
+        let color = faded.as_ref().map_or(color, ID3D12Resource::as_raw);
         if mask.is_some() {
             MASKED.fetch_add(u64::from(mask_host.is_some()), Relaxed);
         }
@@ -1605,6 +1611,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             },
             None => None,
         };
+        // Where sharpening is asked, DLSS writes a texture of ours, sharpened into the output.
+        let sharpen_src = crate::sharpen::prepare_dlss_target(out, ctx.flags & FFX_HDR != 0);
+        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _)| r.as_raw());
+        crate::cardzones::own(list, if guides.is_some() { "layer: DLSS Ray Reconstruction" } else { "layer: DLSS upscale" });
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let (result, reset) = {
             let _held = lock();
@@ -1633,7 +1643,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Color", color);
             // Where the title's mask says so, the current frame's colour over the history.
             map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_host.unwrap_or(std::ptr::null_mut()));
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1671,7 +1681,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some((src, strength)) = &sharpen_src {
+                crate::sharpen::record_from(list, state, src, out, ctx.flags & FFX_HDR != 0, *strength);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
