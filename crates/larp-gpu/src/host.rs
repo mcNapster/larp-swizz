@@ -5937,7 +5937,37 @@ fn late_threads() {
         if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(relay_worker) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
+        // (swizz) The depth-plane passes' pipelines made ahead, off the title's threads.
+        if let Err(e) = std::thread::Builder::new().name("larp-plane-warm".into()).spawn(warm_plane_pipelines) {
+            tracing::warn!(error = %e, "depth planes: no thread to make their pipelines ahead; made at first use");
+        }
     });
+}
+
+/// (swizz, 2026-12-14) Makes the depth-plane pass's pipelines ([`PlanePass::pipeline`]) for every
+/// twin kind and depth format it can meet, on a thread of its own once the device is there. Made
+/// at first use instead, on the title's recording thread, one took 5.9 s inside the driver's
+/// shader cache (a 16 GB mapping) 22 minutes into a play session: the whole game froze.
+fn warm_plane_pipelines() {
+    let started = std::time::Instant::now();
+    while host().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(300) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let Some(pass) = plane_pass() else { return };
+    let t = std::time::Instant::now();
+    // D24S8, D32S8X24, D32, D16: the depth-stencil formats `record_plane_pass` names.
+    let mut made = 0;
+    for steps in [false, true] {
+        for format in [45, 20, 40, 55] {
+            if pass.pipeline(steps, DXGI_FORMAT(format)).is_some() {
+                made += 1;
+            }
+        }
+    }
+    tracing::info!(made, ms = t.elapsed().as_secs_f64() * 1000.0, "depth planes: pipelines made ahead (off the title's threads)");
 }
 
 /// With [`late`]: waits until `done` says so of the line, looked at each
