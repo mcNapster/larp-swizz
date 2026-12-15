@@ -473,6 +473,15 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
 }
 
+/// (swizz) CS_TransmissionVolumetricsSubmerged, the in-scatter and transmittance of the water seen
+/// with the camera under it: the title dispatches it only while the camera is under water.
+const SUBMERGED: &str = "926c46bab3b86bd6";
+
+/// (swizz) Whether the title's pipeline `this` is the water seen from under it ([`SUBMERGED`]).
+pub(crate) fn is_submerged(this: This) -> bool {
+    !this.is_null() && pipeline(this).submerged
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
@@ -558,6 +567,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// (swizz) The water seen from under it ([`SUBMERGED`]): its dispatch marks the frame as one
+    /// under water (`crate::reactive::submerged`).
+    submerged: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -766,6 +778,7 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let host = make::Pending::new(shaders.clone(), graphics);
     let builder = of_builder(&shaders);
+    let submerged = shaders.iter().any(|s| s.hash == SUBMERGED);
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -784,6 +797,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        submerged,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

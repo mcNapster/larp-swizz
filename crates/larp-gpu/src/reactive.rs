@@ -115,6 +115,13 @@ pub(crate) fn drawn(list: u64, targets: &[usize], pipeline: usize) {
 /// The upscaler's dispatch with title resource `colour` as its input, recorded on host list `list`.
 pub(crate) fn dispatching(colour: usize, list: u64) {
     crate::framewarp::dispatched();
+    let left = if SUBMERGED_NOW.swap(false, Relaxed) {
+        SUBMERGED_HOLD
+    } else {
+        SUBMERGED_LEFT.load(Relaxed).saturating_sub(1)
+    };
+    SUBMERGED_LEFT.store(left, Relaxed);
+    SUBMERGED_FRAME.store(left > 0, Relaxed);
     if copying() {
         COLOUR.store(colour, Relaxed);
         add(&DISPATCHING, list);
@@ -542,6 +549,24 @@ static AUTO: AtomicBool = AtomicBool::new(false);
 /// Metres; 0 off.
 static DISTANCE: AtomicU32 = AtomicU32::new(0);
 
+/// (swizz) The frame being recorded dispatched the water seen from under it (the camera is
+/// under water), and the frame at the last upscaler dispatch did ([`dispatching`]). Under water
+/// the water's haze is drawn as see-through draws after the picture copied for the fade, so the
+/// fade thinned the haze itself: whole 16 x 16-pixel squares of the far sea floor lost it
+/// (New 11, 2026-12-14). No smoke or fire burns there, so the fade stands aside for such a frame.
+/// The mark is held for [`SUBMERGED_HOLD`] upscaler dispatches after the last one that saw it:
+/// the water's dispatch and the upscaler's are recorded on different threads, so a frame's mark
+/// can reach the next frame's dispatch instead, and a mark of one frame flickered on and off.
+static SUBMERGED_NOW: AtomicBool = AtomicBool::new(false);
+static SUBMERGED_FRAME: AtomicBool = AtomicBool::new(false);
+static SUBMERGED_LEFT: AtomicU32 = AtomicU32::new(0);
+const SUBMERGED_HOLD: u32 = 60;
+
+/// The water seen from under it was dispatched (`crate::draw`).
+pub(crate) fn submerged() {
+    SUBMERGED_NOW.store(true, Relaxed);
+}
+
 /// From the menu: opacity in percent (100 none), Auto, and the fade distance in metres (0 off).
 pub fn set_smoke(opacity: u32, auto: bool, distance: u32, thin: u32) {
     OPACITY.store(opacity.clamp(10, 100), Relaxed);
@@ -587,7 +612,8 @@ fn thin_count(c: &AtomicU64) {
 /// A particle draw's `count` (vertices or indices) and `instances` as
 /// Smoke Thinning leaves them, for a draw into `targets` with `pipeline`.
 pub(crate) fn thinned(targets: &[usize], pipeline: usize, count: u32, instances: u32) -> (u32, u32) {
-    if THIN.load(Relaxed) == 0 {
+    // (under water the water's haze is see-through draws too: [`SUBMERGED_NOW`])
+    if THIN.load(Relaxed) == 0 || SUBMERGED_FRAME.load(Relaxed) {
         return (count, instances);
     }
     let colour = COLOUR.load(Relaxed);
@@ -618,7 +644,7 @@ pub(crate) fn thinned(targets: &[usize], pipeline: usize, count: u32, instances:
 /// A particle draw sent indirectly: the 256ths of its records' instances
 /// (or quads) the argument clamp is to keep, or None to send it as made.
 pub(crate) fn indirect_keep(targets: &[usize], pipeline: usize) -> Option<u32> {
-    if THIN.load(Relaxed) == 0 {
+    if THIN.load(Relaxed) == 0 || SUBMERGED_FRAME.load(Relaxed) {
         return None;
     }
     let colour = COLOUR.load(Relaxed);
@@ -797,6 +823,13 @@ pub(crate) fn fade(
     inverted: bool,
 ) -> Option<ID3D12Resource> {
     if !fade_wanted() {
+        return None;
+    }
+    if SUBMERGED_FRAME.load(Relaxed) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("smoke fade: stands aside under water (the water's haze is see-through draws too)");
+        }
         return None;
     }
     let k = opacity();

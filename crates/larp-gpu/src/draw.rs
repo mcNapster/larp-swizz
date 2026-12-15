@@ -4037,6 +4037,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        // (swizz) The water seen from under it: this frame is one under water (`crate::reactive`).
+        if crate::pipeline::is_submerged(self.pipeline as This) {
+            crate::reactive::submerged();
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
