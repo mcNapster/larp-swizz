@@ -1537,41 +1537,6 @@ fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// For `crate::ramacct` (`LARP_RAM_ACCOUNT`) and `crate::ramkeep`: host
-/// copies alive and the title bytes they copy, small copies alive, mapped
-/// windows' bytes alive / made / left in the PC's memory, windows let go
-/// and their bytes, and the snapshot pool's buffers and bytes. Atomics, and
-/// the pool's lock for a sum of at most eight capacities.
-pub(crate) fn ram_figures() -> [u64; 10] {
-    let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let (pooled, pool_bytes) = {
-        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
-    };
-    [
-        r(&LIVE[0]),
-        r(&LIVE[1]),
-        r(&SMALL[0]),
-        r(&MAPPED[0]),
-        r(&MAPPED[1]),
-        r(&MAPPED[2]),
-        r(&LET_GO[0]),
-        r(&LET_GO[1]),
-        pooled,
-        pool_bytes,
-    ]
-}
-
-/// `LARP_RAM_TRIM=1` (`crate::ramkeep`): the snapshot pool's buffers given
-/// back to the system (taken out under the pool's lock, freed outside it);
-/// the next snapshots allocate again. Returns the bytes given back.
-pub(crate) fn ram_trim_pool() -> u64 {
-    let taken = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
-    let bytes = taken.iter().map(|v| v.capacity() as u64).sum();
-    drop(taken);
-    bytes
-}
-
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
@@ -1752,22 +1717,6 @@ impl Shadow {
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
-    }
-
-    /// `LARP_BUS_ACCOUNT` (`crate::busacct`), in every build: where the
-    /// card finds the copy, as the diagnostics' `placement` says it: in its
-    /// own memory (0), in its memory the CPU maps (1), a title buffer's
-    /// copy in the PC's memory (2), a window in the PC's memory (3).
-    pub(crate) fn bus_place(&self) -> u8 {
-        if self.pieces || self.uploaded.is_some() || self.fed || self.owned || self.card.is_some() {
-            0
-        } else if self.mapped {
-            1
-        } else if self.window {
-            3
-        } else {
-            2
-        }
     }
 
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted

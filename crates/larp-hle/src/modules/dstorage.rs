@@ -1665,7 +1665,7 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    fn queue_for_test() -> *mut Instance<Queue> {
+    pub(super) fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
         assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
@@ -1767,7 +1767,7 @@ mod inflate_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
-        let q = queue_for_test();
+        let q = super::queue_tests::queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = Request {
             options: MEMORY_SOURCE,
@@ -1798,7 +1798,7 @@ mod inflate_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
-        let q = queue_for_test();
+        let q = super::queue_tests::queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
 
@@ -1853,7 +1853,7 @@ mod inflate_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
-        let q = queue_for_test();
+        let q = super::queue_tests::queue_for_test();
         close(q);
 
         let (handle, ptr) = mip_handle_with_buffer(64);

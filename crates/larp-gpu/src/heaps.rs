@@ -541,7 +541,6 @@ static PC_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_AT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static FREED_AT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static REMADE: AtomicU64 = AtomicU64::new(0);
-const QUIET_MS: u64 = 120_000;
 
 fn ram_ms() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -560,67 +559,6 @@ fn ram_made(kind: usize) {
     if freed != 0 && now - freed < 60_000 {
         REMADE.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-/// `crate::memman`: bytes of heaps of the PC's kinds made since the start,
-/// and heaps made again within 60 s of a release by the manager (must be small).
-pub(crate) fn ram_pc_made() -> (u64, u64) {
-    (PC_MADE.load(Ordering::Relaxed) * HEAP, REMADE.load(Ordering::Relaxed))
-}
-
-/// The empty heaps the manager may release, by PC kind (heap numbers).
-fn ram_extras(pools: &[Pool; 4]) -> Vec<(usize, usize)> {
-    if ahead_mode() != 0 {
-        return Vec::new();
-    }
-    let now = ram_ms();
-    let mut out = Vec::new();
-    for kind in 1..4 {
-        let made = MADE_AT[kind].load(Ordering::Relaxed);
-        if made != 0 && now - made < QUIET_MS {
-            continue;
-        }
-        let empty: Vec<usize> =
-            pools[kind].heaps.iter().enumerate().filter(|(_, h)| h.as_ref().is_some_and(Heap::empty)).map(|(i, _)| i).collect();
-        out.extend(empty.into_iter().skip(1).map(|i| (kind, i)));
-    }
-    out
-}
-
-/// `crate::memman`: bytes it may release now; `None` when the table's lock
-/// is held (never waited for).
-pub(crate) fn ram_spare_pc() -> Option<u64> {
-    let pools = match POOLS.try_lock() {
-        Ok(g) => g,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-    };
-    Some(ram_extras(&pools).len() as u64 * HEAP)
-}
-
-/// `crate::memman`: the extra empty heaps released (as [`put_back`]
-/// releases one: every piece is free, so no buffer lies in it and no
-/// submission can use it); bytes and heaps; `None` when the lock is held.
-pub(crate) fn ram_release_spare_pc() -> Option<(u64, u64)> {
-    let taken: Vec<(usize, Heap)> = {
-        let mut pools = match POOLS.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        let extras = ram_extras(&pools);
-        extras.into_iter().filter_map(|(k, i)| pools[k].heaps[i].take().map(|h| (k, h))).collect()
-    };
-    // Released outside the lock, as `put_back` does.
-    let n = taken.len() as u64;
-    let now = ram_ms();
-    for (k, h) in taken {
-        FREED_AT[k].store(now, Ordering::Relaxed);
-        crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Pc, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
-    }
-    Some((n * HEAP, n))
 }
 
 // ------------------------------------------------------------ heap ahead

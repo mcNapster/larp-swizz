@@ -376,3 +376,13 @@ From the "skodar" build (`larp-827d868-skodar`, GPL-3.0-or-later), by Skodar, af
   `sl.latewarp` plugin (NVIDIA's binaries, shipped in `bin/streamline` under `streamline-license.txt`).
 - The launcher's source (`swizz-launcher/`) was recovered from the 1.1 `larpswizz.exe` after its updater's source
   was lost, and the HDR row added; it builds with the .NET SDK (`dotnet build swizz-launcher -c Release`).
+- From fixafail/Legend v0.3.3 (GPL-3.0-or-later): the wave-wide local shadow classifier
+  (`LARP_LOCAL_SHADOW_CLASSIFIER`, `emit/by_hash.rs`; larpcity/larp PR #2941 by BenjaminEmag, via
+  RicerBoy/DropItLikeItsHot 3cce948) and its register-waterfall headers (`register_waterfalls`,
+  `emit/mod.rs`, Legend a3be0e2); the lamp form of the local shadow atlas (writers' rules in
+  `emit/by_hash/code.rs`, the seven replacement sources in `shaders/legend-lamp/`; larpcity/larp PR #3096
+  by eipastel and #3958, zeldapkmn/larp-RT 60d5d4a16, Legend 29b7cee); the GI Ultra full-resolution
+  reflection rules and their LDS (`LARP_GI_ULTRA_REFLECT_FIX`, `emit/by_hash/gi_ultra_reflect.rs`,
+  `lds_bytes.rs`, `tests/reflection_cache.rs`, `tests/reflection_filter.rs`; zeldapkmn/larp-RT 60d5d4a16
+  via DropItLikeItsHot 3cce948, Legend 1d9684a); the ballot-dword and lane-half fixes of `pairs.rs`
+  (larpcity/larp #5604).

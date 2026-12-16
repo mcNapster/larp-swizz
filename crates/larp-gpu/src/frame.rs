@@ -133,6 +133,36 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     )
 }
 
+/// The last stretch of a frame wait spent spinning (funk-larp's
+/// `sleep_precise`): the sleep ends this far before the tick and the thread spins the rest, so
+/// a timer's late wake-up does not land the title's frame a fraction of a millisecond late.
+const PACE_SPIN_TAIL: Duration = Duration::from_micros(1_500);
+
+/// Whether a frame wait spins its last [`PACE_SPIN_TAIL`]: on unless `LARP_PACE_SPIN=0`. Three tour
+/// pairs on the RTX 4090 / 9800X3D: worst 1% frame time 33.2/32.7/33.5 ms with it, 36.4/39.3/37.2 without.
+fn pace_spin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACE_SPIN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Sleeps `wait`, spinning its last [`PACE_SPIN_TAIL`] when [`pace_spin`] asks for it.
+fn sleep_until_tick(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    if !pace_spin() {
+        std::thread::sleep(wait);
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    if let Some(coarse) = wait.checked_sub(PACE_SPIN_TAIL).filter(|c| !c.is_zero()) {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -181,7 +211,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_until_tick(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred

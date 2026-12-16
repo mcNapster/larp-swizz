@@ -64,55 +64,25 @@ pub(crate) fn on() -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Kind {
-    /// `Host::shared_buffer`: a committed buffer in the PC's memory.
-    SharedCreate = 0,
-    /// Its map.
-    SharedMap = 1,
-    /// `Host::card_mapped_buffer_as`: committed in the card's memory, mapped.
-    CardMapped = 2,
-    /// `Host::uav_buffer`: committed in the card's memory.
-    CardBuffer = 3,
-    /// `Host::uav_buffer_in_heap`: a heap of its own in the card's memory.
-    CardHeap = 4,
-    /// `Host::uav_buffer_from`: a buffer placed in such a heap.
-    CardPlaced = 5,
-    /// `Host::upload_buffer`: upload memory (a first upload's, a list's).
-    Upload = 6,
     /// `crate::heaps`: a heap of placed buffers (128 MiB).
-    PiecesHeap = 7,
+    PiecesHeap = 0,
     /// `crate::heaps`: a buffer placed in one.
-    PiecesPlaced = 8,
+    PiecesPlaced = 1,
     /// The reaper: one release of a slice.
-    ReaperRelease = 9,
-    /// `retire` / `retire_reaped` / `bury`: what is dropped where it is, as
-    /// one batch.
-    InlineDrop = 10,
+    ReaperRelease = 2,
     /// `crate::shadow` `lost`: a copy made and not stored, dropped.
-    CopyLost = 11,
+    CopyLost = 3,
     /// `crate::copyslab`: a standing heap and its pieces (off the frame).
-    SlabHeap = 12,
+    SlabHeap = 4,
 }
 
-const KINDS: usize = 13;
-const KIND_NAMES: [&str; KINDS] = [
-    "PC-memory committed buffer",
-    "its map",
-    "card-memory mapped buffer",
-    "card-memory committed buffer",
-    "card heap of its own",
-    "card buffer placed in it",
-    "upload memory",
-    "heap of placed buffers",
-    "buffer placed in one",
-    "reaper release",
-    "drop where retired (batch)",
-    "copy made and lost (drop)",
-    "copy slabs' standing heap",
-];
+const KINDS: usize = 5;
+const KIND_NAMES: [&str; KINDS] =
+    ["heap of placed buffers", "buffer placed in one", "reaper release", "copy made and lost (drop)", "copy slabs' standing heap"];
 
 impl Kind {
     fn release(self) -> bool {
-        matches!(self, Kind::ReaperRelease | Kind::InlineDrop | Kind::CopyLost)
+        matches!(self, Kind::ReaperRelease | Kind::CopyLost)
     }
 }
 
@@ -122,9 +92,7 @@ const CLASS_NAMES: [&str; 8] =
 const C_RECORDING: u8 = 0;
 const C_RENDER: u8 = 1;
 const C_SUBMIT: u8 = 2;
-pub(crate) const C_REAPER: u8 = 3;
 pub(crate) const C_SLAB_WORKER: u8 = 4;
-const C_OTHER_TITLE: u8 = 5;
 const C_OTHER: u8 = 6;
 pub(crate) const C_AHEAD_WORKER: u8 = 7;
 const CLASSES: usize = 8;
@@ -137,18 +105,6 @@ thread_local! {
     /// The class a frame-path hook saw this thread in ([`seen`]); `u8::MAX`
     /// none. Kept without `LARP_SUBMIT_SPLIT`.
     static SEEN: Cell<u8> = const { Cell::new(u8::MAX) };
-}
-
-/// Frame-path hooks (`crate::reflex::split` `rec`, `execute`,
-/// `frame_posted`, `layer_thread`): the calling thread records (`0`),
-/// renders (`1`), submits (`2`) or is the layer's (`6`). One thread-local
-/// write while on; first word wins, so a recording thread that also
-/// submits stays recording.
-#[inline]
-pub(crate) fn seen(class: u8) {
-    if SEEN.get() == u8::MAX && (on() || crate::copyslab::card_counting()) {
-        SEEN.set(class);
-    }
 }
 
 /// Whether the calling thread is `crate::bufahead`'s worker.
@@ -309,11 +265,9 @@ pub(crate) fn begin(kind: Kind, size: u64) -> Option<Timed> {
         (IN_MAKE.fetch_add(1, Relaxed), IN_RELEASE.load(Relaxed))
     };
     // Page faults: read a call for makes and lost copies; the reaper's
-    // releases take their slice's count; drops where retired are not read
-    // (many and short; their line says "not read").
+    // releases take their slice's count.
     let faults = match kind {
         Kind::ReaperRelease => SLICE_FAULTS.get(),
-        Kind::InlineDrop => None,
         _ => Some(page_faults()),
     };
     Some(Timed {
@@ -326,14 +280,6 @@ pub(crate) fn begin(kind: Kind, size: u64) -> Option<Timed> {
         others_release,
         done_at: DONE.load(Relaxed),
     })
-}
-
-/// The reaper: a slice of releases begins (the page-fault count its
-/// releases are read against).
-pub(crate) fn reaper_slice() {
-    if on() {
-        SLICE_FAULTS.set(Some(page_faults()));
-    }
 }
 
 /// A copy made and dropped by `crate::shadow` `lost` (counted whether or
@@ -471,11 +417,6 @@ pub(crate) fn frame() {
     for (slot, value) in LAST.iter().zip(v) {
         slot.store(value.to_bits(), Relaxed);
     }
-}
-
-/// The last present's columns ([`HEADER`]); `None` with the switch off.
-pub(crate) fn columns() -> Option<[f32; COLUMNS]> {
-    on().then(|| std::array::from_fn(|i| f32::from_bits(LAST[i].load(Relaxed))))
 }
 
 // ------------------------------------------------------------ lines

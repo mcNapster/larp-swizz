@@ -425,11 +425,14 @@ mod tests {
         Scripted {
             host: Box::new(NoPad),
             started: Instant::now(),
-            pending: parse(text).unwrap(),
+            pending: parse(text).unwrap().0,
             buttons: 0,
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            go_file: None,
+            go_at: None,
+            go_checked: None,
         }
     }
 

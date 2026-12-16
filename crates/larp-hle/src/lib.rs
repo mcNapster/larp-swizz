@@ -32,6 +32,7 @@ pub mod mouselook;
 pub mod native_actions;
 pub mod prompts;
 mod registry;
+pub mod q3_guard;
 pub mod rainrange;
 pub mod recguard;
 pub mod runtime;

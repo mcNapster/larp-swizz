@@ -67,6 +67,14 @@ pub fn translate(containers: &[Vec<u8>], jobs: usize) -> usize {
         workers.into_iter().for_each(|w| drop(w.join()));
         finished.store(true, Relaxed);
     });
+    // (swizz) programs whose split into 32-lane waves has a hazard
+    for h in larp_shader::emit::take_hazards() {
+        eprintln!(
+            "precompile: lane pairs: {:016x} {} split in two with a hazard: loop_barriers={} split_lds_atomics={} paired={}",
+            h.hash, h.name, h.loop_barriers, h.split_lds_atomics, h.paired
+        );
+        crate::presentsync::note_hazard(&h);
+    }
     ok.into_inner()
 }
 

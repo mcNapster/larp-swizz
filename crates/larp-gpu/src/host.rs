@@ -12747,11 +12747,6 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     DXGI_SWAP_CHAIN_FLAG(tearing.0 | crate::presentsync::swap_chain_flag().0)
 }
 
-/// Whether the swap chain may tear ([`TEARING`]).
-pub(crate) fn tearing_allowed() -> bool {
-    TEARING.load(Ordering::Relaxed)
-}
-
 /// The interval of the host's presents (`crate::presentsync`: V-Sync, drop late frames; 0 by default).
 pub(crate) fn present_interval() -> u32 {
     crate::presentsync::present_args(TEARING.load(Ordering::Relaxed)).0

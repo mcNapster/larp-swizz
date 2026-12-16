@@ -461,12 +461,6 @@ fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// True while GTA VI has any tracked lockpick / hotwire / fishing / rotate
-/// right-stick minigame mapping actively running (`+0x41 == 1`).
-pub(crate) fn minigame_right_stick_active() -> bool {
-    MINIGAME_RIGHT_STICK_ACTIVE.load(Ordering::Acquire)
-}
-
 /// Installs the surgical native-action and active-context hook when `mnk` is active
 /// and the loaded image matches retail build `1.0.2.1` (`b99f876b`). Call before the
 /// title starts running.

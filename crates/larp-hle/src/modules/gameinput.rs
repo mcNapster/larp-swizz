@@ -198,6 +198,16 @@ pub(crate) fn keys_last() -> bool {
     mnk::enabled() && KEYS_LAST.load(Ordering::Relaxed)
 }
 
+/// Whether mouse and keyboard is on and a pad was the input used last (a pad press after any
+/// key or mouse button): the mouse then gives up the look until a key or a button is pressed,
+/// so a bumped mouse never turns the camera under a pad (funk-larp v1.3.0's controller fix).
+pub(crate) fn pad_last() -> bool {
+    // An input script (`LARP_INPUT_SCRIPT`, the tests') plays on the pad: not a pad in hand.
+    static SCRIPTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let scripted = *SCRIPTED.get_or_init(|| std::env::var_os("LARP_INPUT_SCRIPT").is_some_and(|p| !p.is_empty()));
+    mnk::enabled() && !scripted && !KEYS_LAST.load(Ordering::Relaxed)
+}
+
 /// Whether the button prompts are drawn as key caps now (`LARP_PROMPTS=keys`: always;
 /// otherwise `Prompts` in bindings.ini; auto: [`keys_last`]).
 pub(crate) fn prompt_key_caps() -> bool {

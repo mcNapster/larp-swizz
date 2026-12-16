@@ -62,9 +62,57 @@ const S_NOP: u32 = 0xBF80_0000;
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let gi = if gi_ultra_reflect_fix() { GI_ULTRA_REFLECT } else { &[] };
     CODE.iter()
+        .chain(gi.iter())
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
+/// `LARP_GI_ULTRA_REFLECT_FIX` (on unless `=0`): entries of [`CODE`]'s kind for GI Ultra's
+/// full-resolution reflections (see the file): the two temporal resolves' cache of reflection
+/// texels made to hold what a group reads at the screen's resolution (with [`LDS_BYTES`]), and the
+/// two spatial filters' stores and tiles at that resolution (larpcity/larp #1474: dark hatched
+/// lines every 8 pixels, multicoloured vertical lines, ghosting). Ported from fixafail/Legend
+/// v0.3.3 (1d9684a), from zeldapkmn/larp-RT (60d5d4a16) through RicerBoy/DropItLikeItsHot
+/// (3cce948), GPL-3.0-or-later. Only the four programs' keys change with it ([`rules_for`]).
+const GI_ULTRA_REFLECT: &[Code] = include!("by_hash/gi_ultra_reflect.rs");
+
+/// Whether [`GI_ULTRA_REFLECT`] and [`LDS_BYTES`] apply: on unless `LARP_GI_ULTRA_REFLECT_FIX` is
+/// `0`, `off`, `false` or `no` (read once).
+pub fn gi_ultra_reflect_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_ultra_reflect_fix_for(std::env::var("LARP_GI_ULTRA_REFLECT_FIX").ok().as_deref()))
+}
+
+fn gi_ultra_reflect_fix_for(env: Option<&str>) -> bool {
+    !env.map(str::trim).is_some_and(|s| {
+        s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Compute programs that get more LDS than their header allocates, with
+/// [`gi_ultra_reflect_fix`]: (the length and the FNV-1a of the program's code as stored, the bytes
+/// of group shared memory on the host), keyed as [`GI_ULTRA_REFLECT`]'s rules so the two cannot part.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(code: &[u8]) -> Option<u32> {
+    lds_rule_in(code, gi_ultra_reflect_fix())
+}
+
+fn lds_rule_in(code: &[u8], on: bool) -> Option<u32> {
+    let len = code.len();
+    if !on || !LDS_BYTES.iter().any(|e| e.0 == len) {
+        return None;
+    }
+    let fnv = code_key(code);
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what its
+/// header allocates.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -481,7 +529,32 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_with(h, local_shadow_classifier())
+}
+
+/// [`rule_of`] with the classifier switch given.
+fn rule_with(h: u64, classifier: bool) -> Option<Rule> {
+    if h == LOCAL_SHADOW_CLASSIFIER && classifier {
+        return Some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+/// `shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones` (`_ade1dbeb`): one console
+/// wave a block of 8 x 8 tiles of 16 x 16 pixels. It decides per tile whether a local light's
+/// shadow is traced or taken flat, builds the trace passes' tile lists and writes the per-light
+/// grid they and the light passes read. The wave-wide values are `s_bcnt1_i32_b64` of lane masks
+/// at 0x29a8, 0x2ab0, 0x2b48, 0x2c48, 0x2ce0, 0x2d90 and 0x2e60. As two host waves of 32 lanes
+/// each 8 x 4 half decided for itself: flat 16-pixel blocks in horizontal bands in the shadows
+/// of lamps and car lights. [`Rule::WaveWide`] unless `LARP_LOCAL_SHADOW_CLASSIFIER=0`; tried
+/// first, the translation goes on as before when it does not take. Ported from fixafail/Legend
+/// v0.3.3 (35699f9; larpcity/larp PR #2941 by BenjaminEmag, RicerBoy/DropItLikeItsHot 3cce948),
+/// GPL-3.0-or-later.
+const LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
+
+fn local_shadow_classifier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOCAL_SHADOW_CLASSIFIER").is_none_or(|v| v != "0"))
 }
 
 /// [`rules_for`] of a program no table names.
@@ -515,6 +588,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
+        any = true;
+    }
+    // [`LDS_BYTES`], by the same code (`LARP_GI_ULTRA_REFLECT_FIX`, on unless `=0`)
+    if let Some(bytes) = program.as_ref().and_then(|p| lds_rule(&p.code)) {
+        f.u64(0x4c44_535f_4259_5445); // "LDS_BYTE"
+        f.u32(bytes);
         any = true;
     }
     // [`TABLE`], by the code's key

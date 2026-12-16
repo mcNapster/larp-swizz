@@ -96,7 +96,6 @@ pub mod hdr;
 mod host;
 mod hostcaps;
 // `LARP_HOST_STALL=report`: host create and release calls timed (cnf-extras).
-#[allow(dead_code)] // report hooks on paths this tree has not wired
 mod hoststall;
 // `LARP_HITCH_LOG=<ms>`: what the layer did in each long frame (swizz).
 mod hitch;
@@ -106,7 +105,6 @@ mod bindfast;
 // copies from standing heaps; one maker per new copy (cnf-extras).
 mod copyslab;
 /// `LARP_VIEW_HOLD=report`: the view lock's holds (cnf-extras; off when unset).
-#[allow(dead_code)] // report hooks on paths this tree has not wired
 mod viewhold;
 /// `LARP_BUFFER_AHEAD=report|1`: buffer host copies made by a worker at the title's view write (cnf-extras).
 mod bufahead;
@@ -240,4 +238,16 @@ pub use watch::{
 /// switches, on by default).
 pub(crate) fn switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
+/// Arms or disarms the execution of the indirect dispatches of GI Ultra's full-resolution
+/// reflection and ray binning programs in parts (`larp_hle::q3_guard`, while Ultra is the active
+/// tier; off otherwise, so no other tier pays for it).
+pub fn set_q3_indirect_split(on: bool) {
+    indirect::set_q3_split(on);
+}
+
+/// Whether [`set_q3_indirect_split`] armed it (for the log and tests).
+pub fn q3_indirect_split() -> bool {
+    indirect::q3_split()
 }

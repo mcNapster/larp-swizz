@@ -281,6 +281,17 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A console wave64 program split into two 32-lane host waves whose group barriers (the
+    /// lowering's meetings) stand in a loop each lane leaves on its own: the two halves can
+    /// reach different numbers of them and wait for each other forever. Of this attempt only.
+    /// Ported from VODKA v0.7.1 (skuza-oss/vodka 0585b40, via VCRR 1b135e5), after LarpCity
+    /// #6131 (lysergia25, christopear) and #6509 (Yahiake).
+    pub loop_barriers: bool,
+    /// A console wave64 program of one wave split into two 32-lane host waves that makes
+    /// several returning LDS counter atomics (`ds_add_rtn_u32`, `ds_sub_rtn_u32`): the two
+    /// host waves race at each of them, so the lanes' order can differ from one counter to the
+    /// next where the console keeps one order (blinking smoke plumes). Same port.
+    pub split_lds_atomics: bool,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
@@ -1188,6 +1199,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers (of [`Self::counters`]) whose loop holds a whole-wave section
+    /// (`super::wave::sections`): a waterfall over the wave's values, which ends once each value
+    /// is served, at most once a value. [`Self::count_iteration`] gives these the compute limit
+    /// in every stage.
+    wave_loops: HashSet<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1349,6 +1365,20 @@ struct Span {
     /// What the loads wrote, with what a wave that did not run them holds instead: the
     /// register's old value for a VGPR (its lanes keep it), zero for a scalar.
     written: Vec<(Value, V)>,
+}
+
+/// The blocks of the natural loop of `header`: the header and every block that reaches one
+/// of its back edges' sources (`back(q)`: `q` is a predecessor of `header` behind it) without
+/// passing the header.
+fn loop_body(p: &crate::ir::Program, header: usize, back: impl Fn(usize) -> bool) -> HashSet<usize> {
+    let mut body = HashSet::from([header]);
+    let mut work: Vec<usize> = p.blocks[header].preds.iter().copied().filter(|&q| back(q)).collect();
+    while let Some(b) = work.pop() {
+        if body.insert(b) {
+            work.extend(p.blocks[b].preds.iter().copied());
+        }
+    }
+    body
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1567,6 +1597,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         tests[d] = again && rejoin;
     }
     Some(tests)
+}
+
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit. Ported from VODKA v0.7.1 (skuza-oss/vodka 0585b40).
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -3359,7 +3406,7 @@ impl<'a> Lower<'a> {
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -3380,8 +3427,10 @@ impl<'a> Lower<'a> {
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                // (a branch the wave takes together asks the wave; lane pairs map every thread
+                // id through `FLAT_THREAD_ID` / `WAVE_LANE_INDEX`, VODKA 0585b40)
+                || !x.st.wide.is_empty()
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -3736,6 +3785,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            wave_loops: HashSet::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -4365,6 +4415,9 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+                if loop_body(p, b, |q| back(q)).into_iter().any(|q| !super::wave::sections(p, q).is_empty()) {
+                    self.wave_loops.insert(b);
+                }
             }
         }
         if !self.left.is_empty() {
@@ -4498,6 +4551,33 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // Ported from VODKA v0.7.1 (skuza-oss/vodka 0585b40), after LarpCity #6131
+        // (lysergia25, christopear) and #6509 (Yahiake). When lanes leave a loop on their own,
+        // the two host waves of a console wave can wait for each other forever at a meeting in
+        // the loop, its test included. Only for a split console wave (`halves`), so a host of
+        // 64-lane waves is never flagged.
+        let loop_barriers = self.halves.is_some()
+            && !self.meets.is_empty()
+            && super::one_console_wave(self.x.native)
+            && own_loop_blocks(self.x.st)
+                .is_some_and(|blocks| self.meets.iter().any(|&b| blocks.get(b) == Some(&true)));
+        // Two 32-lane host waves running one 64-lane console wave race on each returning LDS
+        // counter atomic on their own, so successive atomics can interleave in different orders
+        // (CS_Visibility 369cbe906ea72764 assigns emitter sort-key prefixes and sorted-buffer
+        // base offsets with two `ds_add_rtn_u32`: particle cards took another emitter's texture
+        // and position).
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4510,6 +4590,8 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            loop_barriers,
+            split_lds_atomics,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -15674,7 +15756,16 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        // A vertex or mesh lane the limit stops leaves without writing its vertex: the
+        // triangles that use it take a corner from nowhere (the long slabs of distant burning
+        // trees, `MS_VS_OctaSLODWindFire` 63083c777948927a, whose fire-heat waterfall at
+        // 0x1e68 runs a round per fire record of the wave's cells: past 256 where many fires
+        // burn); a pixel lane is discarded (`PS_MapFires` 4af5fbd951bb410a, the same
+        // waterfall at 0xbb0, past 128 in a big fire: holes in its map). A loop holding a
+        // whole-wave section ends by its lanes' own values, so it gets the compute limit in
+        // every stage.
         let limit = match super::loop_limit() {
+            LOOP_LIMIT if self.wave_loops.contains(&to) => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,

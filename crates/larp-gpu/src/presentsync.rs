@@ -36,24 +36,6 @@ static LIVE_SYNC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::n
 static LIVE_DROP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(UNSET);
 static LIVE_OFFSET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(UNSET);
 
-/// F10: `field` 0 V-Sync (0 off, 1 on, 2 to 4 a fraction of the refresh, 5 Latent Sync), 1 drop late
-/// frames (0 or 1), 2 Latent Sync's tear line (scanlines); `None` goes back to the launcher's value.
-pub fn ask(field: u8, value: Option<f64>) {
-    let v = value.filter(|v| v.is_finite()).map_or(UNSET, |v| v.round() as i32);
-    match field {
-        0 => LIVE_SYNC.store(v, Relaxed),
-        1 => LIVE_DROP.store(v, Relaxed),
-        2 => LIVE_OFFSET.store(v, Relaxed),
-        _ => return,
-    }
-    tracing::info!(field, value = v, "presentation: changed in F10 ({})", mode());
-}
-
-/// F10's status line for the presentation rows.
-pub fn status() -> String {
-    rows().into_iter().map(|(l, v)| format!("{l}: {v}")).collect::<Vec<_>>().join("  |  ")
-}
-
 /// V-Sync as asked: 0 off, 1 to 4, or 5 Latent Sync (F10's, else the launcher's).
 fn sync_asked() -> i32 {
     let live = LIVE_SYNC.load(Relaxed);
@@ -210,6 +192,38 @@ pub fn frame_begin() {
     }
 }
 
+/// (swizz) `logs\lane-hazards.txt` next to the `bin` folder (or the working folder's `logs`):
+/// one line per program whose split into 32-lane waves has a hazard, kept across runs, each
+/// program once.
+pub(crate) fn note_hazard(h: &larp_shader::emit::Hazard) {
+    use std::io::Write;
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent()?.parent().map(|p| p.join("logs")))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from("logs"));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("lane-hazards.txt");
+    let hash = format!("{:016x}", h.hash);
+    if std::fs::read_to_string(&path).is_ok_and(|t| t.contains(&hash)) {
+        return;
+    }
+    let kind = match (h.loop_barriers, h.split_lds_atomics) {
+        (true, true) => "both: waits in a loop (can hang) + racing counters (garbles)",
+        (true, false) => "waits in a loop (can hang)",
+        _ => "racing counters (garbles)",
+    };
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(
+            f,
+            "{hash}  {:<60}  {kind}  paired={}  unix={when}",
+            if h.name.is_empty() { "(no name)" } else { h.name },
+            if h.paired { "yes" } else { "no" }
+        );
+    }
+}
+
 // ---- present statistics ----
 
 static QUEUED: AtomicU32 = AtomicU32::new(0);
@@ -222,6 +236,18 @@ pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
     let n = N.load(Relaxed);
     if n % 120 == 0 {
         flip_mode(swap_chain);
+        // (swizz) programs whose split into 32-lane waves has a hazard, as translated
+        for h in larp_shader::emit::take_hazards() {
+            note_hazard(&h);
+            tracing::info!(
+                name = h.name,
+                hash = format_args!("{:016x}", h.hash),
+                loop_barriers = h.loop_barriers,
+                split_lds_atomics = h.split_lds_atomics,
+                paired = h.paired,
+                "lane pairs: a console wave split in two with a hazard"
+            );
+        }
     }
     if N.fetch_add(1, Relaxed) % 8 != 0 {
         return;
@@ -288,69 +314,6 @@ fn flip_words(mode: isize) -> String {
         -3 => "not told (DXGI has no statistics yet)".into(),
         m => format!("mode {m}"),
     }
-}
-
-pub(crate) fn rows() -> Vec<(&'static str, String)> {
-    let mut rows = vec![("Sync", mode())];
-    let tearing = crate::host::tearing_allowed();
-    let mut chain = format!("flip discard, {}", if tearing { "tearing allowed" } else { "no tearing" });
-    if WAIT.load(Relaxed) != 0 {
-        chain += &format!(", waitable ({} frame{})", max_latency(), if max_latency() == 1 { "" } else { "s" });
-    }
-    if tearing && interval() == 0 && !latent() {
-        chain += ", G-Sync/FreeSync can follow";
-    }
-    rows.push(("Swap chain", chain));
-    // (DXGI answers on few swap chains, so a row only where it does; PresentMon is the sure way.)
-    if FLIP.load(Relaxed) >= 0 {
-        rows.push(("Shown", flip_words(FLIP.load(Relaxed))));
-    }
-    if latent() && LOCKED.load(Relaxed) {
-        let period = PERIOD_NS.load(Relaxed) as f64;
-        rows.push(("Refresh", format!("{:.3} Hz locked, {} / {} lines", 1e9 / period, VISIBLE.load(Relaxed), TOTAL.load(Relaxed))));
-    }
-    // (Not where Streamline's swap chain shows the frames: its statistics are its proxy's, not the screen's;
-    // with flip metering the frames are held after the present, so PresentMon is the sure way.)
-    if STATS.load(Relaxed) && !crate::skodar::ready() {
-        let each = f64::from(REFRESHES_X100.load(Relaxed)) / 100.0;
-        rows.push(("Presents", format!("{} queued, {each:.2} refreshes each", QUEUED.load(Relaxed))));
-    }
-    rows
-}
-
-/// The sync mode in words.
-fn mode() -> String {
-    if latent() {
-        return if LOCKED.load(Relaxed) { format!("Latent Sync, tear line {:+}", latent_offset()) } else { "Latent Sync (finding the refresh)".to_owned() };
-    }
-    match interval() {
-        0 => "V-Sync off".to_owned(),
-        1 if drop_late() => "V-Sync, drop late frames".to_owned(),
-        1 => "V-Sync".to_owned(),
-        n => format!("V-Sync 1/{n} of the refresh"),
-    }
-}
-
-/// F9's line: the mode, and the statistics where the swap chain gives them.
-#[allow(dead_code)]
-pub(crate) fn summary() -> String {
-    let mut s = if latent() {
-        if LOCKED.load(Relaxed) { format!("Latent Sync (tear line {:+})", latent_offset()) } else { "Latent Sync (finding the refresh)".to_owned() }
-    } else {
-        match interval() {
-            0 => "V-Sync off".to_owned(),
-            1 if drop_late() => "V-Sync, drop late frames".to_owned(),
-            1 => "V-Sync".to_owned(),
-            n => format!("V-Sync 1/{n}"),
-        }
-    };
-    if WAIT.load(Relaxed) != 0 {
-        s += &format!(", latency {}", max_latency());
-    }
-    if STATS.load(Relaxed) {
-        s += &format!(", queued {}, {:.2} refreshes each", QUEUED.load(Relaxed), f64::from(REFRESHES_X100.load(Relaxed)) / 100.0);
-    }
-    s
 }
 
 // ---- Latent Sync ----

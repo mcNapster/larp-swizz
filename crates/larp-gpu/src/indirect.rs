@@ -584,6 +584,37 @@ const OVER: &[&str] = &[
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
 ];
 
+/// Programs of GI Ultra's (the title's fourth RT quality tier) full-resolution reflections and
+/// ray binning, whose indirect dispatches can pass [`PART`] groups in x only there: their writers
+/// count tiles or rays of a render that is four times as large as the lower tiers' (half-resolution
+/// reflections). They are executed in parts only while the guard of `larp_hle::q3_guard` has found
+/// Ultra active ([`set_q3_split`]), so every other tier pays no clamp pass and no barrier for
+/// them. By hash, in order. (The two spatial filters are also in [`BOUNDED`] as `Screen` below
+/// Ultra: that bound holds for the half-resolution list the title writes there.)
+const OVER_Q3: &[&str] = &[
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning
+    "63381c3250b287fa", // CS_SpatialFilter_Std
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha
+    "dd411d22d78b3625", // CS_GenerateRayBins
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    "ff6fdf23ce0b9048", // CS_SpatialFilter
+];
+
+/// Armed by `larp_hle::q3_guard` while GI Ultra is the active tier.
+static Q3_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Arms or disarms the execution of [`OVER_Q3`] in parts.
+pub(crate) fn set_q3_split(on: bool) {
+    Q3_SPLIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`OVER_Q3`] is executed in parts now.
+pub(crate) fn q3_split() -> bool {
+    Q3_SPLIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
@@ -675,7 +706,15 @@ const BOUNDED: &[(&str, Bound)] = &[
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+    bounded_at(hash, q3_split())
+}
+
+/// [`bounded`] with [`OVER_Q3`] in parts or not (`q3`).
+fn bounded_at(hash: &str, q3: bool) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
+        return None;
+    }
+    if q3 && OVER_Q3.binary_search(&hash).is_ok() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))

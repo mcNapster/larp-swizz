@@ -1084,6 +1084,7 @@ mod tests {
         let m = [[1.5, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 0.001, -1.0], [0.0, 0.0, 0.15, 0.0]];
         CameraConstants {
             view_to_clip: m,
+            world_to_view: IDENTITY,
             clip_to_view: IDENTITY,
             clip_to_prev_clip: IDENTITY,
             prev_clip_to_clip: IDENTITY,

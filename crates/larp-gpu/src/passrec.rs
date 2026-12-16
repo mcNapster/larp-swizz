@@ -1179,9 +1179,19 @@ pub(crate) fn presented(frame: u64) {
             add(at::PENDING_LOST, lost);
         }
     }
+    // (swizz) A file `record.toggle` in the records' folder works as F8 does, checked every 30th
+    // present: for test runs, which press no keys (F7 and F8 are left to the player).
+    if frame % 30 == 0 {
+        let file = base().join("record.toggle");
+        if file.exists() {
+            let _ = std::fs::remove_file(&file);
+            TOGGLE_ASKED.store(true, Relaxed);
+            tracing::info!("pass recorder: record.toggle found, continuous recording toggled");
+        }
+    }
     if TOGGLE_ASKED.swap(false, Relaxed) {
         if TOGGLE.load(Relaxed) {
-            toggle_off(frame, "F8");
+            toggle_off(frame, "F8 or record.toggle");
         } else {
             toggle_on(c, frame);
         }

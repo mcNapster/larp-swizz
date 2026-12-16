@@ -313,39 +313,10 @@ thread_local! {
     static LOCAL_DRAWS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 }
 
-/// Draws a recording thread counts before it adds them to [`DRAWS`] (no
-/// shared atomic at every draw; the figures lag by at most this per thread).
-const DRAWS_BATCH: u32 = 64;
-
-/// A draw, mesh dispatch or dispatch was recorded (`crate::draw`), its bindings set.
-#[inline]
-pub(crate) fn drawn() {
-    if on() {
-        let hit = u32::from(HIT.replace(false));
-        let (n, h) = LOCAL_DRAWS.get();
-        let (n, h) = (n + 1, h + hit);
-        if n >= DRAWS_BATCH || hit != 0 {
-            DRAWS[0].fetch_add(u64::from(n), Relaxed);
-            DRAWS[1].fetch_add(u64::from(h), Relaxed);
-            LOCAL_DRAWS.set((0, 0));
-        } else {
-            LOCAL_DRAWS.set((n, h));
-        }
-    }
-}
-
 /// The runtime refused a card buffer `may_place` allowed.
 pub(crate) fn runtime_refused() {
     if on() {
         RUNTIME.fetch_add(1, Relaxed);
-    }
-}
-
-/// A look at the system gave `f` (`super::look`, once a frame).
-pub(crate) fn looked(f: &super::Figures) {
-    if on() && f.used > f.budget {
-        OVER.fetch_add(1, Relaxed);
-        OVER_MOST.fetch_max(f.used - f.budget, Relaxed);
     }
 }
 
@@ -496,23 +467,6 @@ fn compare_held(frame: u64) {
 /// draws and dispatches that asked a refused copy, refused copies asked
 /// (each once) and their MB, MB moved; all since the last row.
 pub(crate) const HEADER: &str = ",place_pc_draws,place_pc_copies,place_pc_mb,place_moved_mb";
-/// The number of those columns.
-pub(crate) const COLUMNS: usize = 4;
-
-/// The row's columns since the last row; `None` with the switch off.
-pub(crate) fn columns() -> Option<[f32; COLUMNS]> {
-    if !on() {
-        return None;
-    }
-    static LAST: Mutex<[u64; 4]> = Mutex::new([0; 4]);
-    let bound = BOUND.iter().map(get).fold([0, 0], |a, b| [a[0] + b[0], a[1] + b[1]]);
-    let now = [DRAWS[1].load(Relaxed), bound[0], bound[1], MOVED[1].load(Relaxed)];
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    let d: [u64; 4] = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
-    *last = now;
-    let mb = |b: u64| b as f32 / (1 << 20) as f32;
-    Some([d[0] as f32, d[1] as f32, mb(d[2]), mb(d[3])])
-}
 
 /// The line: every 5 s (since the last) and at exit (since the start).
 fn line(exit: bool) {

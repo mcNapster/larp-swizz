@@ -367,9 +367,13 @@ impl Bindings {
     /// (Caps Lock's light), as the window's thread last read it
     /// ([`note_drive_toggle`]).
     fn driving(&self, seat: Seat) -> bool {
+        // (swizz) With DriveAuto the seat is read, and on foot (no seat) the toggle key does
+        // nothing: Caps Lock left on would turn W into the throttle, RT, which on foot shoots.
         self.drive.bound()
             && ((self.drive_auto && note_seat(&DRIVE_WAS, seat == Seat::Driver, "driving"))
-                || (self.drive_toggle.is_some() && DRIVE_TOGGLED.load(Relaxed)))
+                || (self.drive_toggle.is_some()
+                    && DRIVE_TOGGLED.load(Relaxed)
+                    && (!self.drive_auto || seat != Seat::None)))
     }
 
     /// Whether the flying layer is on: bound, `FlyAuto`, the pilot's seat.
@@ -776,7 +780,10 @@ pub(crate) fn enabled() -> bool {
 /// The cursor is hidden: mouse and keyboard on, F10 closed, the cursor held
 /// at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
-    enabled() && !MENU_OPEN.load(Relaxed) && !mouse_locked() && (crate::mouselook::captured() || mouse().centered)
+    enabled()
+        && !MENU_OPEN.load(Relaxed)
+        && !mouse_locked()
+        && (crate::mouselook::captured() || mouse().centered || super::pad_last())
 }
 
 #[derive(Default)]
@@ -934,7 +941,10 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     }
     // The title's look takes the mouse 1:1 in the world; on its menus the
     // cursor is free, and on the weapon wheel the mouse is the stick.
-    let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none() && !mouse_locked();
+    // With a pad used last the mouse lets the look go (`super::pad_last`): not captured, its
+    // motion dropped, the cursor still hidden over the window, until a key or a button.
+    let pad_last = super::pad_last();
+    let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none() && !mouse_locked() && !pad_last;
     crate::mouselook::set_captured(hwnd, native);
     let native = native && !crate::mouselook::radial_wheel_active();
     let now = Instant::now();
@@ -945,8 +955,8 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         m.centered = false;
         m.delta = [0, 0];
         m.last = Some(now);
-    } else if mouse_locked() {
-        // Locked out: no stick from the mouse, and the cursor left alone.
+    } else if mouse_locked() || pad_last {
+        // Locked out, or a pad in the user's hands: no stick from the mouse, the cursor left alone.
         *m = Mouse { window: hwnd as usize, ..Default::default() };
     } else if crate::mouselook::installed() && !crate::mouselook::captured() {
         // A menu: the cursor is the title's and the player's, not the look's.
@@ -1304,6 +1314,11 @@ mod tests {
         assert!(!b.driving(Seat::None));
         assert!(b.driving(Seat::Driver));
         assert!(!b.driving(Seat::AircraftPilot));
+        // Caps Lock on: on foot still nothing (W stays forward), as a passenger the driving keys
+        DRIVE_TOGGLED.store(true, Relaxed);
+        assert!(!b.driving(Seat::None));
+        assert!(b.driving(Seat::Passenger));
+        DRIVE_TOGGLED.store(false, Relaxed);
     }
 
     #[test]

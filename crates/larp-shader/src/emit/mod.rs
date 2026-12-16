@@ -110,6 +110,9 @@ mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+/// Lane pairs for the hazards of a split console wave (VODKA v0.7.1, 0585b40, via VCRR).
+#[cfg(test)]
+mod lane_pair_tests;
 mod lower;
 mod made;
 mod meshexact;
@@ -606,8 +609,208 @@ pub fn emit(
     r
 }
 
-/// [`emit`]: the forms tried.
+/// [`emit`]: the forms tried, then lane pairs for the one chosen when its split into two
+/// 32-lane host waves has a hazard ([`lower::Lowered::loop_barriers`],
+/// [`lower::Lowered::split_lds_atomics`]). Ported from VODKA v0.7.1 (skuza-oss/vodka 0585b40,
+/// via VCRR 1b135e5), adapted to this tree: the hazards travel by the form's DXIL
+/// ([`note_form`]) rather than through every form's return type.
 fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    FORMS.with(|f| f.borrow_mut().clear());
+    let hash = by_hash::hash(c);
+    let chosen = choose_form(c, native, p, st, io, res)?;
+    let (loop_barriers, split_lds_atomics) = form_hazards(&chosen.dxil);
+    // Only the form chosen matters: an earlier attempt that had the hazard and was dropped
+    // does not ask for lane pairs.
+    if loop_barriers || split_lds_atomics {
+        HAZARDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Hazard {
+            hash,
+            name: program_name(c.raw),
+            loop_barriers,
+            split_lds_atomics,
+            paired: pair_only(hash),
+        });
+    }
+    // (swizz) Only the programs `LARP_PAIR_ONLY` names take lane pairs for a hazard (default
+    // CS_Visibility 369cbe906ea72764, the smoke cards' sort; `all` for every one, as VCRR):
+    // pairing every flagged program drew a blue band over the sea floor at New 11.
+    if !pair_only(hash) {
+        return Ok(chosen);
+    }
+    let hazard = if loop_barriers {
+        Some("a group barrier in a loop each lane leaves on its own")
+    } else if split_lds_atomics {
+        Some("several returning LDS counter atomics")
+    } else {
+        None
+    };
+    let Some(hazard) = hazard else { return Ok(chosen) };
+    let paired = {
+        let _rules = by_hash::enter(by_hash::rules(c));
+        let _hash = by_hash::enter_hash(hash);
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+        lane_pairs(c, native, p)
+    };
+    paired_or_refused(chosen, Some(paired), hash, host_uses_wave32(), hazard)
+}
+
+/// A program whose chosen form splits one console wave into two 32-lane host waves with a
+/// hazard ([`emit_forms`]), for the host's log ([`take_hazards`]).
+#[derive(Clone, Debug)]
+pub struct Hazard {
+    pub hash: u64,
+    /// The program's name as its container keeps it (`CS_Visibility`), or empty.
+    pub name: &'static str,
+    /// A group barrier in a loop each lane leaves on its own (the halves can wait for each
+    /// other forever: a GPU hang).
+    pub loop_barriers: bool,
+    /// Several returning LDS counter atomics (the halves race: mismatched slots).
+    pub split_lds_atomics: bool,
+    /// Lane pairs asked for it (`LARP_PAIR_ONLY`).
+    pub paired: bool,
+}
+
+/// The name a console program's container keeps (`CS_Visibility_7226f52c_Wrapped` gives
+/// `CS_Visibility`): the first word of letters, digits and `_` ending in `_Wrapped`.
+fn program_name(raw: &[u8]) -> &'static str {
+    let Some(end) = raw.windows(8).position(|w| w == b"_Wrapped") else { return "" };
+    let start = raw[..end].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |i| i + 1);
+    let Ok(word) = std::str::from_utf8(&raw[start..end]) else { return "" };
+    // without the build tag (`_7226f52c`)
+    let word = match word.rsplit_once('_') {
+        Some((head, tag)) if tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => word,
+    };
+    kept_text(word.to_owned())
+}
+
+static HAZARDS: std::sync::Mutex<Vec<Hazard>> = std::sync::Mutex::new(Vec::new());
+
+/// The hazards found since the last call (translations only: a program read from the cache
+/// is not seen).
+pub fn take_hazards() -> Vec<Hazard> {
+    std::mem::take(&mut *HAZARDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+thread_local! {
+    /// The forms lowered for the program [`emit_forms`] is on: a digest of each one's DXIL and
+    /// its two hazards.
+    static FORMS: std::cell::RefCell<Vec<(u64, bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn dxil_digest(dxil: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dxil.hash(&mut h);
+    h.finish()
+}
+
+/// Records a lowered form's hazards (`emit_program`), for [`form_hazards`].
+fn note_form(dxil: &[u8], loop_barriers: bool, split_lds_atomics: bool) {
+    if loop_barriers || split_lds_atomics {
+        let d = dxil_digest(dxil);
+        FORMS.with(|f| f.borrow_mut().push((d, loop_barriers, split_lds_atomics)));
+    }
+}
+
+/// The hazards of the form whose DXIL is `dxil` (none if no form with a hazard made it).
+fn form_hazards(dxil: &[u8]) -> (bool, bool) {
+    let d = dxil_digest(dxil);
+    FORMS.with(|f| {
+        f.borrow().iter().rev().find(|e| e.0 == d).map_or((false, false), |e| (e.1, e.2))
+    })
+}
+
+/// Whether `native` is a console wave64 compute program whose thread group is that one wave.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64 && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// The program [`emit_forms`] gives for the form chosen (`chosen`) and, when that form has a
+/// hazard (`hazard`) of a console wave split into two 32-lane host waves, its lane pairs
+/// (`paired`, [`lane_pairs`]). Lane pairs that run in waves of 32 are taken. On a host of
+/// 32-lane waves a known hazard is never run split: the program is refused (a replacement
+/// without a translation can still serve it, `larp-gpu` `shader_replace::without_translation`),
+/// but a descriptor read only as data is refused as such, for [`emit`]'s retry with measured
+/// descriptors. Any other host keeps `chosen`. Ported from VODKA v0.7.1 (0585b40).
+fn paired_or_refused(
+    chosen: HostShader,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+    hazard: &str,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return Ok(chosen),
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return Ok(chosen),
+        Some(Err(e @ ShaderError::Unsupported { what: lower::ONLY_DATA, .. })) => return Err(e),
+        // (swizz) Where the pairs do not take, the split form stays, as before this port: VCRR
+        // refuses it for a replacement to serve without a translation, and for e4a9f58e3acfcf7b
+        // (decal resolve) that drew a blue band over the sea floor at New 11. `LARP_PAIR_REFUSE=1`
+        // refuses as VCRR does.
+        Some(_) if !pair_refuse() => return Ok(chosen),
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: {hazard}, in a group of one console wave run as two 32-lane host \
+             waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// The programs that take lane pairs when `LARP_PAIR_ONLY` is unset: CS_Visibility (the smoke
+/// cards' sort: blinking smoke and blobs) and the seven particle emitters whose LDS counter
+/// atomics race when split (fire and explosion particles), as the user played them through
+/// a night of fires and explosions without a fault.
+const PAIR_DEFAULT: &str = "369cbe906ea72764,407eca669212d400,5e3dd99e0f067aee,18d957e62926ed3e,\
+                            a40ae27594631121,57f1b81de55c2842,ae0deeafe219c15c,9fe711566bec0d0a";
+
+/// Whether `hash` may take lane pairs for a hazard ([`emit_forms`]): `LARP_PAIR_ONLY`, hashes
+/// separated by commas or `all`; [`PAIR_DEFAULT`] when unset.
+fn pair_only(hash: u64) -> bool {
+    static ONLY: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        let v = std::env::var("LARP_PAIR_ONLY").unwrap_or_else(|_| PAIR_DEFAULT.to_owned());
+        if v.trim() == "all" {
+            return None;
+        }
+        Some(v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())
+    });
+    only.as_ref().is_none_or(|l| l.contains(&hash))
+}
+
+/// `LARP_PAIR_REFUSE=1`: a split form whose lane pairs do not take is refused ([`paired_or_refused`]).
+fn pair_refuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PAIR_REFUSE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds, each distinct text kept once.
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// [`emit_forms`]: the forms tried, the first that does for the host taken.
+fn choose_form(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -687,7 +890,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false);
+            let again = widen_from(c, native, p, false, register_waterfalls(p));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -809,7 +1012,7 @@ fn emit_forms(
                 ir::note_still_wide();
             } else {
                 let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                    ir::without_stall_guard(|| choose_form(c, native, p, st, io, res));
                 if again.is_ok() && !wide {
                     return again;
                 }
@@ -1019,6 +1222,68 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_from(c, native, p, per_lane_resources, Vec::new())
+}
+
+/// A register waterfall reads one active lane's index, serves the lanes that share it and
+/// retries with the remaining EXEC bits. The loop header is reached by every lane once, but not
+/// on the later per-lane rounds. A Wave64 first-lane read may exchange through group memory on
+/// Wave32, so both halves must also take the backedge as one wave: these headers start wide.
+/// Covers 0x0b68 and 0x2510 of the local shadow classifier (`2620618869072a85`), whose light
+/// lists otherwise split the group on a retry. Ported from fixafail/Legend v0.3.3 (a3be0e2),
+/// GPL-3.0-or-later.
+fn register_waterfalls(p: &ir::Program) -> Vec<usize> {
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, block)| {
+            (matches!(block.exit, ir::Exit::Branch { taken, .. } if taken == b)
+                && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
+                && block.insts.iter().any(|i| i.name() == "v_readfirstlane_b32")
+                && block.insts.iter().any(|i| i.name() == "v_movrels_b32"))
+            .then_some(b)
+        })
+        .collect()
+}
+
+#[test]
+fn indexed_read_retries_together_even_when_every_lane_reaches_the_header() {
+    // Synthetic wave64: group lanes by v0, read v[2 + v0] and restore EXEC.
+    let program = |read: u32| {
+        let words = [
+            0xbe88_047e, // s_mov_b64 s[8:9], exec
+            0x7e0c_0500, // v_readfirstlane_b32 s6, v0
+            0xd4c2_0002,
+            0x0002_0006, // v_cmp_eq_u32 s[2:3], s6, v0
+            0xbe82_2402, // s_and_saveexec_b64 s[2:3], s[2:3]
+            0xbefc_0306, // s_mov_b32 m0, s6
+            read,
+            0x89fe_027e, // s_xor_b64 exec, exec, s[2:3]
+            0xbf89_fff8, // s_cbranch_execnz back to v_readfirstlane
+            0xbefe_0408, // s_mov_b64 exec, s[8:9]
+            0xbf81_0000, // s_endpgm
+        ];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        ir::build(&bytes, true, 8).unwrap()
+    };
+    let p = program(0x7e02_8702); // v_movrels_b32 v1, v2
+    let header = p.blocks.iter().position(|b| b.offset == 4).unwrap();
+    let wide = register_waterfalls(&p);
+    assert_eq!(wide, [header]);
+    let st = structure::structure_wide(&p, &wide.into_iter().collect()).unwrap();
+    assert!(st.wide.contains(&header));
+    assert_eq!(st.wave_any[header], Some(true));
+    assert!(register_waterfalls(&program(0x7e02_0302)).is_empty()); // ordinary v_mov_b32
+}
+
+/// [`widen`] with the blocks of `initial` wide from the first round.
+fn widen_from(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    initial: Vec<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     widen_can_run(native)?;
     let io = io::raise(p, native)?;
     let per_lane = if per_lane_resources {
@@ -1027,14 +1292,7 @@ fn widen(
     } else {
         None
     };
-    widen_loop(
-        c,
-        native,
-        p,
-        &io,
-        per_lane.as_ref(),
-        std::collections::HashSet::new(),
-    )
+    widen_loop(c, native, p, &io, per_lane.as_ref(), initial.into_iter().collect())
 }
 
 fn widen_loop(
@@ -1253,6 +1511,7 @@ fn emit_program(
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
+    note_form(&l.dxil, l.loop_barriers, l.split_lds_atomics);
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
