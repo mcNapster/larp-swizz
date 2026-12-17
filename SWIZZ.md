@@ -18,6 +18,12 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **1.3.1: no squares in lamp-lit haze** (2026-12-16): the package no longer ships the ready-made
+  `bin\shader-replace\6697dff15287e544.compute.dxil` (the title's
+  `CS_GatherRaymarchedLocalLightsClassified16`, which lights fog and haze by lamps in 16-pixel tiles).
+  That file came with VODKA's replacements on 2026-12-11; it lit whole tiles of haze blown-out white or
+  pink indoors (clubs, garages). Our own translation of the program now runs instead. Measured at the
+  club: blown-out share of the screen 0.14 with the file, 0.035 without; tour 54.7 fps (was 53.0).
 - **Larp Swizz name** (2026-12-08): the launcher is `larpswizz.exe` (was `larp-nerr.exe`; its
   settings stay in `%LOCALAPPDATA%\larp-nerr`), and the game window reads "Larp Swizz" with its
   fps line. Update zips made from now on carry `larpswizz.exe`.
