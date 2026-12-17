@@ -62,6 +62,20 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// One of the layer's picture controls (`larp_gpu::postfx`, the
+    /// samplers' anisotropy).
+    Picture(Knob),
+}
+
+/// The layer's picture controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Knob {
+    /// Anisotropic filtering forced on the title's filtered samplers (2 to 16).
+    Anisotropy,
+    Vibrance,
+    LumaSharpen,
+    Contrast,
+    Warmth,
 }
 
 impl Target {
@@ -83,6 +97,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
+            Target::Picture(_) => Some("off"),
         }
     }
 
@@ -102,7 +117,8 @@ impl Target {
             | Target::MfgUnlocker
             | Target::Hdr
             | Target::TextureDetail
-            | Target::FirstPerson => false,
+            | Target::FirstPerson
+            | Target::Picture(_) => false,
         }
     }
 }
@@ -438,6 +454,56 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "anisotropy",
+        page: Page::Picture,
+        label: "Texture filtering (next start)",
+        about: "Anisotropic filtering on every texture the game filters smoothly: roads, floors and walls seen at a slant stay sharp further away. The game asks for less on most of them. Samplers are made as the game loads, so a change shows fully at the next start. Costs next to nothing on a recent card.",
+        target: Target::Picture(Knob::Anisotropy),
+        choices: &[c("off", 0.0), c("2x", 2.0), c("4x", 4.0), c("8x", 8.0), c("16x", 16.0)],
+        when: When::Now,
+        env: Some("LARP_ANISOTROPY"),
+    },
+    Setting {
+        key: "vibrance",
+        page: Page::Picture,
+        label: "Vibrance",
+        about: "Dull colours made richer (above 0) or quieter (below 0), the already strong ones left mostly as they are, so skin does not go orange. Applied to the finished picture, before the interface.",
+        target: Target::Picture(Knob::Vibrance),
+        choices: &[c("-0.5", -0.5), c("-0.25", -0.25), c("0", 0.0), c("+0.15", 0.15), c("+0.3", 0.3), c("+0.5", 0.5), c("+0.75", 0.75), c("+1", 1.0)],
+        when: When::Now,
+        env: Some("LARP_VIBRANCE"),
+    },
+    Setting {
+        key: "luma_sharpen",
+        page: Page::Picture,
+        label: "Detail sharpening",
+        about: "An extra sharpening of fine detail in brightness only (colours keep their edges), on the finished picture, with its halos held small. Adds to the upscaler's sharpening; use either or a little of both.",
+        target: Target::Picture(Knob::LumaSharpen),
+        choices: &[c("off", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
+        when: When::Now,
+        env: Some("LARP_LUMASHARPEN"),
+    },
+    Setting {
+        key: "contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "More (above 0) or less (below 0) difference between dark and light, about the middle grey, on the finished picture.",
+        target: Target::Picture(Knob::Contrast),
+        choices: &[c("-0.3", -0.3), c("-0.2", -0.2), c("-0.1", -0.1), c("0", 0.0), c("+0.05", 0.05), c("+0.1", 0.1), c("+0.2", 0.2), c("+0.3", 0.3)],
+        when: When::Now,
+        env: Some("LARP_CONTRAST"),
+    },
+    Setting {
+        key: "warmth",
+        page: Page::Picture,
+        label: "Warm / cool",
+        about: "The picture's white balance: warmer (above 0, toward orange) or cooler (below 0, toward blue), on the finished picture.",
+        target: Target::Picture(Knob::Warmth),
+        choices: &[c("-1", -1.0), c("-0.5", -0.5), c("-0.25", -0.25), c("0", 0.0), c("+0.25", 0.25), c("+0.5", 0.5), c("+1", 1.0)],
+        when: When::Now,
+        env: Some("LARP_WARMTH"),
+    },
+    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
@@ -592,7 +658,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun: Medium at least.", 0x588, Kind::I32, QUALITY_MEDIUM_UP, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights (lamps, neon, headlights). High is clean and costs about 1% on the downtown tour.", 0x58c, Kind::I32, QUALITY, When::Now),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -600,7 +666,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows (default: Low; above Low they can leave blocky tiles).", 0x5ac, Kind::I32, QUALITY, When::Reset),
+    untested("shadow_soft_shadows", "Soft shadows", "Soft shadows. Above Low is clean since 1.3.1 (the blocky tiles came from a retired replacement shader, not this option).", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),

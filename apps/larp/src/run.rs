@@ -229,6 +229,7 @@ pub fn run(
     // Hair in the sun's hair tile shadows at the title's own rt_local_shadows (larp-frontier, issue #12;
     // LARP_HAIR_TILE_SHADOWS=off leaves it out): a byte-checked title patch.
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    crate::pool48::install(image.base(), image.info().size_of_image as usize);
     // The dynamic weather and season fix (sov87; LARP_WEATHER_FIX=0 off,
     // left out with LARP_WEATHER=classic).
     crate::weather_dynamic::install(&hash, image.base());

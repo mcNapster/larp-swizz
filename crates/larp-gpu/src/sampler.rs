@@ -5,6 +5,28 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// Anisotropy forced on the title's smooth samplers (the `anisotropy`
+/// option), 0 or 1 none; samplers made from then on take it.
+static FORCED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Samplers made with it forced.
+static FORCED_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Forces anisotropic filtering of `n` (2 to 16; 0 or 1 none) on the smooth
+/// samplers the title makes from now on.
+pub fn set_anisotropy(n: u32) {
+    let n = if n >= 2 { n.min(16) } else { 0 };
+    if FORCED.swap(n, std::sync::atomic::Ordering::Relaxed) != n {
+        tracing::info!(anisotropy = n, "samplers: anisotropic filtering {}", if n >= 2 { "forced on smooth samplers made from now on" } else { "as the title asks" });
+    }
+}
+
+/// The menu's line for the option.
+pub fn anisotropy_status() -> String {
+    let n = FORCED.load(std::sync::atomic::Ordering::Relaxed);
+    let made = FORCED_MADE.load(std::sync::atomic::Ordering::Relaxed);
+    if n >= 2 { format!("{n}x on {made} samplers so far; those made before the change keep theirs until the next start.") } else { "As the game asks.".to_owned() }
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -42,11 +64,22 @@ impl Fields {
             2 => 3,
             _ => u32::from(compares),
         };
+        // Anisotropy forced (`set_anisotropy`): on a plain trilinear sampler
+        // (smooth in all three, no comparison or min/max), or raised on an
+        // anisotropic one. Point samplers (the interface, look-ups) are left.
+        let forced = FORCED.load(std::sync::atomic::Ordering::Relaxed);
+        let trilinear = self.min == 1 && self.mag == 1 && self.mip == 2;
+        let force = forced >= 2 && reduction == 0 && (trilinear || aniso);
+        let aniso = aniso || force;
+        let anisotropy = if force { self.anisotropy.max(forced) } else { self.anisotropy };
         let filter = if aniso {
             0x55
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
+        if force {
+            FORCED_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
@@ -54,7 +87,7 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                anisotropy.clamp(1, 16)
             } else {
                 1
             },

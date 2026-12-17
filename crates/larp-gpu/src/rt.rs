@@ -1006,9 +1006,39 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     }
 }
 
+/// (swizz) A bottom level's packed indices as decoded for it ([`record_jobs`]): the buffer
+/// that holds them and, per geometry, what was decoded (geometry, source and bias, triangles,
+/// corner swap) and the card address of its indices. An update of the structure must have the
+/// triangles of its build (D3D12), so an update in place whose packed index buffers are the
+/// same ones takes these again instead of decoding them each frame (some 300 updates and 970
+/// decode passes a frame on the downtown tour). A full build decodes again and replaces them;
+/// the structure's end drops them ([`gone`]).
+struct Decoded {
+    buffer: ID3D12Resource,
+    geometries: Vec<((usize, (u64, u64), u32, bool), u64)>,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Decoded {}
+
+static DECODED: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Decoded>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+/// Updates that took their decoded indices again ([`DECODED`]), and decode passes saved.
+static KEPT_INDICES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `LARP_RT_KEEP_INDICES=0`: every update decodes its packed indices again ([`DECODED`]).
+fn keep_indices() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_KEEP_INDICES").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "host ray tracing: updates take their structure's decoded indices again (LARP_RT_KEEP_INDICES)");
+        on
+    })
+}
+
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
+    DECODED.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
@@ -3049,6 +3079,38 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // (swizz) Updates in place of a bottom level whose packed indices were decoded for it:
+    // those again ([`DECODED`]).
+    if keep_indices() && jobs.iter().any(|j| !j.top && j.flags & 0x20 != 0 && !j.decodes.is_empty()) {
+        let standing: Vec<bool> = {
+            let m = map_read();
+            jobs.iter()
+                .map(|j| {
+                    !j.top
+                        && j.flags & 0x20 != 0
+                        && !j.decodes.is_empty()
+                        && m.as_ref().and_then(|m| m.get(&j.dest)).is_some_and(|s| !s.top && s.updatable)
+                })
+                .collect()
+        };
+        let cache = DECODED.lock().unwrap_or_else(|e| e.into_inner());
+        for (job, _) in jobs.iter_mut().zip(standing).filter(|(_, s)| *s) {
+            let Some(d) = cache.get(&job.dest) else { continue };
+            if d.geometries.len() != job.decodes.len() || d.geometries.iter().zip(&job.decodes).any(|(a, b)| a.0 != *b) {
+                continue;
+            }
+            for &((g, ..), at) in &d.geometries {
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
+            }
+            l.keep(&d.buffer);
+            let n = KEPT_INDICES[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let passes = KEPT_INDICES[1].fetch_add(job.decodes.len() as u64, Ordering::Relaxed) + job.decodes.len() as u64;
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::info!(updates = n, passes, kept = cache.len(), "host ray tracing: updates that took their decoded indices again (LARP_RT_KEEP_INDICES)");
+            }
+            job.decodes.clear();
+        }
+    }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3069,8 +3131,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
+        let mut fresh: Vec<(u64, Vec<((usize, (u64, u64), u32, bool), u64)>)> = Vec::new();
         for job in &mut jobs {
+            let mut geometries = Vec::new();
             for &(g, (source, bias), triangles, swap) in &job.decodes {
+                geometries.push(((g, (source, bias), triangles, swap), base + at));
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
@@ -3082,6 +3147,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 at += decoded_indices(triangles);
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+            }
+            if !job.top && !geometries.is_empty() && job.flags & 0x1 != 0 {
+                fresh.push((job.dest, geometries));
+            }
+        }
+        if keep_indices() && !fresh.is_empty() {
+            let mut cache = DECODED.lock().unwrap_or_else(|e| e.into_inner());
+            for (dest, geometries) in fresh {
+                cache.insert(dest, Decoded { buffer: out.clone(), geometries });
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {

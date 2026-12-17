@@ -100,14 +100,56 @@ struct Settings {
     /// `LARP_VIBRANCE_BALANCE=r,g,b`: vibrance's weight per channel, 0 to 4
     /// each.
     balance: [f32; 3],
+    /// The `contrast` option: -0.5 to 0.5, 0 off; the distance from middle
+    /// grey times one more than it.
+    contrast: f32,
+    /// The `warmth` option: -1 (cooler) to 1 (warmer), 0 off.
+    warmth: f32,
 }
 
-const DEFAULT: Settings = Settings { sharpen: 0.0, clamp: 0.035, vibrance: 0.0, balance: [1.0; 3] };
+const DEFAULT: Settings = Settings { sharpen: 0.0, clamp: 0.035, vibrance: 0.0, balance: [1.0; 3], contrast: 0.0, warmth: 0.0 };
+
+/// One of the pass's controls the menu sets while the title runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Knob {
+    Sharpen,
+    Vibrance,
+    Contrast,
+    Warmth,
+}
+
+/// Sets `knob` to `v` from the next frame (the menu's options; each
+/// clamped to its range).
+pub fn ask(knob: Knob, v: f32) {
+    let mut s = current().lock().unwrap_or_else(|e| e.into_inner());
+    match knob {
+        Knob::Sharpen => s.sharpen = v.clamp(0.0, 3.0),
+        Knob::Vibrance => s.vibrance = v.clamp(-1.0, 1.0),
+        Knob::Contrast => s.contrast = v.clamp(-0.5, 0.5),
+        Knob::Warmth => s.warmth = v.clamp(-1.0, 1.0),
+    }
+}
+
+/// The menu's line for the picture controls.
+pub fn status() -> String {
+    if let Some(why) = GIVEN_UP.get() {
+        return format!("The picture pass was given up this run: {why}");
+    }
+    let s = settings();
+    if s.on() {
+        format!(
+            "Picture pass on: detail {:.2}, vibrance {:+.2}, contrast {:+.2}, warmth {:+.2}.",
+            s.sharpen, s.vibrance, s.contrast, s.warmth
+        )
+    } else {
+        "Picture pass off (every control at 0).".to_owned()
+    }
+}
 
 impl Settings {
     /// Whether the pass runs at all.
     fn on(&self) -> bool {
-        self.sharpen > 0.0 || self.vibrance != 0.0
+        self.sharpen > 0.0 || self.vibrance != 0.0 || self.contrast != 0.0 || self.warmth != 0.0
     }
 }
 
@@ -150,12 +192,23 @@ fn parse(var: impl Fn(&str) -> Option<String>) -> Settings {
         clamp: get("LARP_LUMASHARPEN_CLAMP", 0.001..=1.0, DEFAULT.clamp),
         vibrance: get("LARP_VIBRANCE", -1.0..=1.0, DEFAULT.vibrance),
         balance,
+        contrast: get("LARP_CONTRAST", -0.5..=0.5, DEFAULT.contrast),
+        warmth: get("LARP_WARMTH", -1.0..=1.0, DEFAULT.warmth),
     }
 }
 
-fn settings() -> &'static Settings {
-    static SETTINGS: OnceLock<Settings> = OnceLock::new();
-    SETTINGS.get_or_init(|| {
+/// The settings as they stand: the variables' at first, then the menu's.
+fn current() -> &'static Mutex<Settings> {
+    static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
+    SETTINGS.get_or_init(|| Mutex::new(from_environment()))
+}
+
+fn settings() -> Settings {
+    *current().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn from_environment() -> Settings {
+    (|| {
         let s = parse(|name| std::env::var(name).ok());
         if s.on() {
             tracing::info!(
@@ -167,7 +220,7 @@ fn settings() -> &'static Settings {
             );
         }
         s
-    })
+    })()
 }
 
 /// Whether the pass is asked for (and not given up).
@@ -180,9 +233,9 @@ cbuffer Constants : register(b0) {
     float sharp_strength;
     float sharp_clamp;
     float vibrance;
-    float pad;
+    float contrast;
     float3 balance;
-    float pad2;
+    float warmth;
     int2 last;
 };
 Texture2D<float4> picture : register(t0);
@@ -215,6 +268,12 @@ float4 ps(float4 position : SV_Position) : SV_Target {
         float saturation = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
         rgb = luma + (rgb - luma) * (1.0 + vibrance * balance * (1.0 - saturate(saturation)));
     }
+    if (contrast != 0.0) {
+        rgb = 0.5 + (rgb - 0.5) * (1.0 + contrast);
+    }
+    if (warmth != 0.0) {
+        rgb *= float3(1.0 + 0.08 * warmth, 1.0 + 0.01 * warmth, 1.0 - 0.08 * warmth);
+    }
     return float4(max(rgb, 0.0), colour.a);
 }
 "#;
@@ -229,11 +288,11 @@ fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize]
         f(s.sharpen),
         f(s.clamp),
         f(s.vibrance),
-        0,
+        f(s.contrast),
         f(s.balance[0]),
         f(s.balance[1]),
         f(s.balance[2]),
-        0,
+        f(s.warmth),
         width.saturating_sub(1),
         height.saturating_sub(1),
     ]
@@ -475,7 +534,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
     let Some(copy) = pass.copy(&host.device, &desc) else { return false };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = constants(settings(), width, height);
+    let constants = constants(&settings(), width, height);
     let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
@@ -601,7 +660,7 @@ mod tests {
             ("LARP_VIBRANCE", "-0.25"),
             ("LARP_VIBRANCE_BALANCE", "1,0.5,2"),
         ]));
-        assert_eq!(s, Settings { sharpen: 1.5, clamp: 0.05, vibrance: -0.25, balance: [1.0, 0.5, 2.0] });
+        assert_eq!(s, Settings { sharpen: 1.5, clamp: 0.05, vibrance: -0.25, balance: [1.0, 0.5, 2.0], ..DEFAULT });
         assert!(s.on());
         let s = parse(env(&[("LARP_LUMASHARPEN", "9"), ("LARP_VIBRANCE", "-3"), ("LARP_LUMASHARPEN_CLAMP", "0")]));
         assert_eq!((s.sharpen, s.vibrance, s.clamp), (3.0, -1.0, 0.001));
@@ -623,7 +682,7 @@ mod tests {
 
     #[test]
     fn constants_layout() {
-        let s = Settings { sharpen: 0.65, clamp: 0.035, vibrance: 0.15, balance: [1.0, 2.0, 3.0] };
+        let s = Settings { sharpen: 0.65, clamp: 0.035, vibrance: 0.15, balance: [1.0, 2.0, 3.0], ..DEFAULT };
         let c = constants(&s, 2560, 1440);
         let f = f32::from_bits;
         assert_eq!((f(c[0]), f(c[1]), f(c[2])), (0.65, 0.035, 0.15));

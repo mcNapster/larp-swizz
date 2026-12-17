@@ -243,6 +243,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
+        // A number among the choices' (an `x` after it, a `+` before it), or off.
+        Target::Picture(_) => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t
+                .trim_end_matches('x')
+                .trim_start_matches('+')
+                .parse::<f64>()
+                .ok()
+                .filter(|v| s.choices.iter().any(|c| (c.value - v).abs() < 1e-6)),
+        },
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -282,6 +292,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::MfgUnlock => larp_gpu::mfg_unlock::set(value == Some(1.0)),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::start(value.map(|v| v == 1.0)),
         Target::Hdr => larp_gpu::hdr::ask(value.map(|v| v == 1.0)),
+        Target::Picture(knob) => {
+            use larp_game::settings::Knob;
+            use larp_gpu::postfx::{Knob as Fx, ask};
+            let v = value.unwrap_or(0.0) as f32;
+            match knob {
+                Knob::Anisotropy => larp_gpu::sampler::set_anisotropy(v as u32),
+                Knob::Vibrance => ask(Fx::Vibrance, v),
+                Knob::LumaSharpen => ask(Fx::Sharpen, v),
+                Knob::Contrast => ask(Fx::Contrast, v),
+                Knob::Warmth => ask(Fx::Warmth, v),
+            }
+        }
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -300,6 +322,8 @@ fn ours_status(target: Target) -> String {
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
         Target::Hdr => larp_gpu::hdr::status(),
+        Target::Picture(larp_game::settings::Knob::Anisotropy) => larp_gpu::sampler::anisotropy_status(),
+        Target::Picture(_) => larp_gpu::postfx::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -641,7 +665,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::MfgUnlocker
             | Target::Hdr
             | Target::TextureDetail
-            | Target::FirstPerson => None,
+            | Target::FirstPerson
+            | Target::Picture(_) => None,
         }
     }
 }
@@ -672,7 +697,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::MfgUnlocker
             | Target::Hdr
             | Target::TextureDetail
-            | Target::FirstPerson => {}
+            | Target::FirstPerson
+            | Target::Picture(_) => {}
         }
     }
 }

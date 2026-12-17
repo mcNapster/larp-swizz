@@ -1,6 +1,6 @@
 # Larp Swizz
 
-**Version 1.4** (2026-12-16). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+**Version 1.5** (2026-12-17). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
 shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
 bottom). A Frankenstein build, and proud of it. `SWIZZ.md` lists every change, `docs/SWITCHES.md`
 the `LARP_*` switches.
@@ -48,6 +48,32 @@ says what the setting under the mouse does. Its settings are in `LarpSwizz.ini` 
 - **About:** what this build is, and credits to everyone whose work is in it.
 
 The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
+
+## What's new in 1.5
+
+**A crash fix**
+- Long, heavy scenes (police chases, many fires and explosions) could crash the game: it keeps a
+  fixed pool of 20,000 small objects, and when that fills up several threads write through an empty
+  address at once. larp now sizes the pool at 80,000 entries as the game starts (the same fix as
+  PengVIn's; `LARP_POOL48=off` leaves the game's size).
+
+**New picture controls (F10 > Picture, and the launcher's Graphics page)**
+- **Texture filtering**: off, 2x, 4x, 8x or 16x anisotropic filtering, so roads, floors and walls at
+  a slant stay sharp further away. It cost nothing on an RTX 4090. Applies fully at the next start.
+- **Vibrance**, **Detail sharpening**, **Contrast** and **Warm / cool**: change live while you play,
+  applied to the finished picture before the interface. All at 0 leaves the picture as it was.
+
+**Faster ray tracing**
+- When the game updates a ray-tracing structure in place (about 300 times a frame), larp reuses the
+  triangle data it already decoded for that structure instead of decoding it again: about 700 fewer
+  small GPU passes a frame, and the ray-tracing build time went from 1.18 to 1.03 ms a frame
+  (`LARP_RT_KEEP_INDICES=0` turns it off).
+
+**Settings notes**
+- Soft shadows and ray-traced local (lamp) shadows above Low are clean now: the blocky tiles came from
+  the replacement shader removed in 1.3.1. Lamp shadows on High cost about 1 % on the downtown test.
+- Draw distance (`lod_scale`) measured: 1 = +1.5 % fps, 1.5 = the middle, 2 = -3 %. Grass distance 2
+  costs about 2 %.
 
 ## What's new in 1.4
 
@@ -188,7 +214,7 @@ and checked by screenshots; what made the game slower or changed the picture was
 ## The F10 menu
 
 F10 opens and closes it; while it is open the game gets no input. Pages: **Favorites**, **Picture**
-(the game's settings), Larp Swizz's **Perf**, **Player**, **Vehicle**, **Screen** and **World**,
+(the game's settings, plus texture filtering, vibrance, detail sharpening, contrast and warm / cool), Larp Swizz's **Perf**, **Player**, **Vehicle**, **Screen** and **World**,
 **Controls** (your `bindings.ini` keys, changed in the game), **System** (export, import, quit) and
 **Untested** (settings the game reads whose effect on PC is not known). The Larp Swizz pages run inside
 the game through its own script functions, called straight from larp (no extra DLL), with or without
@@ -260,12 +286,16 @@ a starting point for a strong PC, not a rule.
   decals, POM, hair, fur, timecycle and every max-texture option at ultra.
 - Shadows (directional, local, soft, grass), global illumination, reflections, mirrors and water at
   high.
-- Ray-traced local shadows low, ray-traced LOD light shadows off, ray-traced dynamic shadows off.
+- Soft shadows ultra, ray-traced local shadows high, ray-traced LOD light shadows off, ray-traced
+  dynamic shadows off.
 - Exposure +0.5, motion blur on (limit 4), VRS off, map MSAA on.
 
 ## Known issues
 
 - Heavy fire and smoke still costs a lot of frame rate (see above).
+- Grass facing the sun at sunset has a bright white sheen. It is there with every replacement shader
+  off and comes from the game's lighting of the grass; it may be the game's own look.
+- Alt-tabbing back into the game can freeze it for up to a second as the window gets focus again.
 - In windowed mode at a Windows display scale above 100 % the picture is stretched by Windows unless
   the sharp window option is on.
 - `ISSUES.md` lists older reports from the builds this one is based on.

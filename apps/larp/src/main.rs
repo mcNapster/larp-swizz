@@ -12,6 +12,7 @@ mod effects;
 mod weather;
 mod weather_dynamic;
 mod hair;
+mod pool48;
 mod heap_events;
 mod hooks;
 mod inspect;

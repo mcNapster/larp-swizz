@@ -18,6 +18,15 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **1.5: crash fix, picture controls, faster ray-tracing updates** (2026-12-17): `apps/larp/src/pool48.rs`
+  grows the title's pool of 48-byte objects from 20,000 to 80,000 entries at title+0xcc83ec (heavy scenes
+  filled it and crashed writing through null at title+0x4f3fc13; PengVIn PR 2583 found the same; 80,000 stays
+  under the free list's 17-bit index and the maker's 0x5fffff bytes; `LARP_POOL48=off`). The Picture page
+  gets `anisotropy` (off to 16x, forced on the title's trilinear samplers, `crates/larp-gpu/src/sampler.rs`),
+  `vibrance`, `luma_sharpen`, `contrast` and `warmth` (live, `crates/larp-gpu/src/postfx.rs`). Bottom-level
+  updates in place reuse the packed indices decoded for their structure (`crates/larp-gpu/src/rt.rs`,
+  `LARP_RT_KEEP_INDICES`): RT build time 1.18 to 1.03 ms a frame on the tour. Soft and ray-traced local
+  shadows above Low are noted clean in their help text.
 - **1.4: new F10 menu and launcher look** (2026-12-16): F10 is a card in Larp Swizz green
   (`crates/larp-gpu/src/overlay/sheet.rs`, `crates/larp-hle/src/settings/menu.rs`): a bubble for each
   choice, switches, sliders with a default bubble, names coloured by when a change takes effect (yellow
