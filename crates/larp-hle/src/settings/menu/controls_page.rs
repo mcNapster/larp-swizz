@@ -6,14 +6,12 @@
 //! a change plays at once; a line larp would not read is refused, and the
 //! file stays as it was.
 
-use larp_gpu::overlay::{self, Band, Panel, Tone};
+use larp_gpu::overlay::Tone;
+use larp_gpu::overlay::sheet::{Button, Control, Item as SheetItem, Status};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
 use super::super::State;
-use super::{
-    ABOUT_ROWS, BACK, COLUMNS, CONFIRM, CONTROLS, DOWN, EFFECT_ROWS, LABEL_AT, LEFT, NEXT_PAGE, PAGE_COUNT, PREV_PAGE,
-    RIGHT, UP, VALUE_AT, VISIBLE, WHEN_AT, close, row, rule, span, title_row, wrap,
-};
+use super::{BACK, CONFIRM, CONTROLS, DOWN, NEXT_PAGE, PREV_PAGE, UP, VISIBLE, close, hints, present, turn_page};
 use crate::modules::gameinput::mnk;
 
 /// bindings.ini's name, the label shown, and what it does (the game's
@@ -70,10 +68,10 @@ pub(super) fn act(s: &mut State, act: u32) {
         s.menu.cursor[CONTROLS] = (at + ROWS.len() - 1) % ROWS.len();
     } else if act & DOWN != 0 {
         s.menu.cursor[CONTROLS] = (at + 1) % ROWS.len();
-    } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (CONTROLS + 1) % PAGE_COUNT;
+    } else if act & PREV_PAGE != 0 {
+        turn_page(s, -1);
+    } else if act & NEXT_PAGE != 0 {
+        turn_page(s, 1);
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
             s.menu.note = Some("Mouse and keyboard is off this run (no bindings.ini at the start): nothing to change.".into());
@@ -179,53 +177,41 @@ pub(super) fn side_keys(s: &mut State) -> bool {
 
 pub(super) fn show(s: &State) {
     let at = s.menu.cursor[CONTROLS].min(ROWS.len() - 1);
-    let top = s.menu.top[CONTROLS];
-    let mut rows = vec![
-        title_row(CONTROLS),
-        row(
-            Band::Plain,
-            vec![
-                span(1, "Your keys (bindings.ini): changes save and play at once.", Tone::Dim),
-                span(WHEN_AT + 6, format!("{}/{}", at + 1, ROWS.len()), Tone::Dim),
-            ],
-        ),
-        rule(),
-    ];
-    for slot in 0..VISIBLE {
-        let Some(&(name, label, _)) = ROWS.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
-        };
-        let selected = top + slot == at;
-        let mut spans = vec![span(LABEL_AT, label, if selected { Tone::Heading } else { Tone::Text })];
-        match s.menu.capture.filter(|_| selected) {
-            Some((_, add, _)) => {
-                spans.push(span(VALUE_AT, if add { "[ press a key to add ]" } else { "[ press a key ]" }, Tone::Later));
-            }
-            None => {
-                let keys = mnk::binding_text(name).unwrap_or_default();
-                let shown = if keys.is_empty() || keys.eq_ignore_ascii_case("none") { "-".to_owned() } else { keys };
-                let shown: String = shown.chars().take((WHEN_AT - VALUE_AT + 4) as usize).collect();
-                spans.push(span(VALUE_AT, shown, Tone::Value));
-            }
-        }
-        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
-    }
-    rows.push(rule());
-    let (name, _, about) = ROWS[at];
-    let mut lines = wrap(&format!("{about} ({name} in bindings.ini)"), (COLUMNS - 2) as usize);
-    lines.resize(ABOUT_ROWS + EFFECT_ROWS, String::new());
-    for line in lines.into_iter().take(ABOUT_ROWS + EFFECT_ROWS) {
-        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
-    }
+    let top = s.menu.top[CONTROLS].min(ROWS.len() - 1);
+    let items = ROWS
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(VISIBLE)
+        .map(|(i, &(name, label, _))| {
+            let control = match s.menu.capture.filter(|_| i == at) {
+                Some((_, add, _)) => Control::Text(if add { "press a key to add" } else { "press a key" }.to_owned(), Tone::Later),
+                None => {
+                    let keys = mnk::binding_text(name).unwrap_or_default();
+                    let shown = if keys.is_empty() || keys.eq_ignore_ascii_case("none") { "-".to_owned() } else { keys };
+                    Control::Text(shown.chars().take(28).collect(), Tone::Value)
+                }
+            };
+            SheetItem { label: label.to_uppercase(), status: Status::Plain, control, favourite: None }
+        })
+        .collect();
+    let (name, label, about) = ROWS[at];
     let status = if mnk::enabled() { String::new() } else { "Mouse and keyboard is off this run.".to_owned() };
-    rows.push(row(Band::Plain, vec![span(1, s.menu.note.clone().unwrap_or(status), Tone::Later)]));
-    rows.push(rule());
-    let hints = if s.menu.capture.is_some() {
-        "Press the key, mouse button or wheel   Delete unbind   Esc cancel"
+    let mut hint = hints("Set key");
+    if s.menu.capture.is_some() {
+        hint = vec![(Button::B, "Esc".to_owned(), "Cancel".to_owned())];
     } else {
-        "A/Enter set key   Insert add key   Delete unbind   Left/Right page   B/Esc close"
-    };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel { columns: COLUMNS, rows });
+        hint.retain(|h| h.0 != Button::X);
+        hint.push((Button::Keys, "Ins Del".to_owned(), "Add, unbind".to_owned()));
+    }
+    present(
+        s,
+        "Your keys (bindings.ini): changes save and play at once.",
+        items,
+        Some(at - top),
+        (top, ROWS.len()),
+        (label, format!("{about} ({name} in bindings.ini)")),
+        s.menu.note.clone().unwrap_or(status),
+        hint,
+    );
 }

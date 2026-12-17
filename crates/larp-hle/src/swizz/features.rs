@@ -128,9 +128,6 @@ fn switched_off(s: &mut State, v: &HashMap<&'static str, usize>, me: Ent) {
     if off("freeze_clock") {
         void(id::PAUSE_CLOCK, &[A::B(false), A::B(false)]);
     }
-    if off("gravity") {
-        void(id::SET_GRAVITY_LEVEL, &[A::I(0)]);
-    }
     if off("no_cops") {
         void(id::SET_CREATE_RANDOM_COPS, &[A::B(true)]);
     }
@@ -147,9 +144,6 @@ fn switched_off(s: &mut State, v: &HashMap<&'static str, usize>, me: Ent) {
         s.burning.clear();
     }
     // Changed (not only off): applied once.
-    if at(v, "gravity") != was("gravity") {
-        void(id::SET_GRAVITY_LEVEL, &[A::I(at(v, "gravity") as i32)]);
-    }
     if at(v, "freeze_clock") != was("freeze_clock") && on(v, "freeze_clock") {
         void(id::PAUSE_CLOCK, &[A::B(true), A::B(false)]);
     }
@@ -206,9 +200,6 @@ pub fn frame() {
         void(id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[A::F(d)]);
         void(id::SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[A::F(d)]);
         void(id::SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[A::F(d)]);
-    }
-    if on(&v, "peds_flee") {
-        void(id::SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME, &[A::E(me)]);
     }
     // Fire guard: the game's frame time, smoothed over about half a second.
     let target = [0.0f32, 30.0, 40.0, 50.0, 60.0][at(&v, "fire_guard").min(4)];

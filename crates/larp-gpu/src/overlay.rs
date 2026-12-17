@@ -16,6 +16,7 @@
 
 mod font;
 pub mod perf;
+pub mod sheet;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -103,7 +104,14 @@ const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
 /// more at each show, over all places).
 struct Slot {
     shown: AtomicBool,
-    panel: Mutex<Option<(u64, Panel)>>,
+    panel: Mutex<Option<(u64, Content)>>,
+}
+
+/// What a place shows: rows on a grid, or the settings menu's sheet.
+#[derive(Clone)]
+enum Content {
+    Grid(Panel),
+    Sheet(sheet::Sheet),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -114,7 +122,7 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
-fn put(place: Place, panel: Panel) {
+fn put(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -132,7 +140,51 @@ fn take_away(place: Place) {
 /// Shows `panel` in the middle from the next present on, in place of the
 /// one shown there.
 pub fn show(panel: Panel) {
-    put(Place::Middle, panel);
+    put(Place::Middle, Content::Grid(panel));
+}
+
+/// The sheet's last drawing: its scale and where its parts are (units).
+static SHEET_HITS: Mutex<Option<(f32, Vec<sheet::Hit>)>> = Mutex::new(None);
+/// Where the middle's panel was last put: its left, top, width and height,
+/// and the output's width and height, in the output's pixels.
+static SHEET_PLACE: Mutex<Option<[u32; 6]>> = Mutex::new(None);
+/// How far the menu has been moved from the middle, in the output's pixels.
+static SHEET_OFFSET: Mutex<(i32, i32)> = Mutex::new((0, 0));
+
+/// The sheet's point (units) under a point of the output given in 0..1 of
+/// its width and height, if the sheet is there.
+pub fn sheet_point(nx: f32, ny: f32) -> Option<(f32, f32)> {
+    let place = (*SHEET_PLACE.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let s = SHEET_HITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.0;
+    let [x, y, w, h, ow, oh] = place.map(|v| v as f32);
+    let (px, py) = (nx * ow, ny * oh);
+    (px >= x && py >= y && px < x + w && py < y + h).then(|| ((px - x) / s, (py - y) / s))
+}
+
+/// What of the sheet is under a point of the output (0..1 of its width and
+/// height), and the point in units.
+pub fn sheet_hit(nx: f32, ny: f32) -> Option<(sheet::Target, f32, f32)> {
+    let (ux, uy) = sheet_point(nx, ny)?;
+    let hits = SHEET_HITS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, hits) = hits.as_ref()?;
+    hits.iter()
+        .rev()
+        .find(|h| ux >= h.rect[0] && ux < h.rect[2] && uy >= h.rect[1] && uy < h.rect[3])
+        .map(|h| (h.target, ux, uy))
+}
+
+/// Moves the menu by a part of the output's width and height.
+pub fn sheet_move(dnx: f32, dny: f32) {
+    let Some([_, _, _, _, ow, oh]) = *SHEET_PLACE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let mut off = SHEET_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+    off.0 += (dnx * ow as f32).round() as i32;
+    off.1 += (dny * oh as f32).round() as i32;
+}
+
+/// Shows the settings menu's `sheet` in the middle from the next present
+/// on, in place of what is shown there.
+pub fn show_sheet(sheet: sheet::Sheet) {
+    put(Place::Middle, Content::Sheet(sheet));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -143,7 +195,7 @@ pub fn hide() {
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+    put(Place::Corner, Content::Grid(panel));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -154,7 +206,7 @@ pub(crate) fn hide_corner() {
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+    put(Place::Top, Content::Grid(panel));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -525,6 +577,18 @@ impl Texel {
     }
 }
 
+/// Linear BT.709 light (1 = `paper` nits) as 10-bit PQ codes of BT.2020.
+fn pq_of(rgb: [f32; 3], paper: f32) -> [u32; 3] {
+    const M: [[f32; 3]; 3] = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]];
+    std::array::from_fn(|i| {
+        let l = (M[i][0] * rgb[0] + M[i][1] * rgb[1] + M[i][2] * rgb[2]).max(0.0) * paper / 10_000.0;
+        let (m1, m2, c1, c2, c3) = (0.159_301_76, 78.843_75, 0.835_937_5, 18.851_563, 18.687_5);
+        let p = l.powf(m1);
+        let v = ((c1 + c2 * p) / (1.0 + c3 * p)).powf(m2);
+        (v.clamp(0.0, 1.0) * 1023.0).round() as u32
+    })
+}
+
 /// An f32 in [0, 1] as an IEEE half (normal values and zero only).
 fn half(v: f32) -> u16 {
     if v <= 0.0 {
@@ -555,6 +619,10 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    // An HDR10 or scRGB output takes the menu's display colours as light, at
+    // the SDR paper white (`crate::hdr`).
+    let hdr = crate::hdr::hdr_active();
+    let paper = crate::hdr::paper_white();
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -571,13 +639,20 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         .add(4 * x)
                         .cast::<[u8; 4]>()
                         .write_unaligned([b, g, r, 255]),
+                    Texel::Rgb10a2 if hdr => {
+                        let [r, g, b] = pq_of([linear(r), linear(g), linear(b)], paper);
+                        let v = r | g << 10 | b << 20 | 3 << 30;
+                        out.add(4 * x).cast::<u32>().write_unaligned(v);
+                    }
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        // scRGB under HDR: 1 is 80 nits, the menu at paper white.
+                        let k = if hdr { paper / 80.0 } else { 1.0 };
+                        let v = [half(linear(r) * k), half(linear(g) * k), half(linear(b) * k), half(1.0)];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -590,8 +665,13 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
 /// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
+fn picture(
+    place: Place,
+    drawn: u64,
+    output: (u32, u32),
+    look_of: impl FnOnce(&Panel) -> Option<Look>,
+) -> Option<(u64, Picture, Look)> {
+    let (number, content) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
         if *number == drawn {
@@ -599,8 +679,18 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
         }
         (*number, panel.clone())
     };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    match content {
+        Content::Grid(panel) => {
+            let look = look_of(&panel)?;
+            Some((number, raster(&panel, look), look))
+        }
+        Content::Sheet(sheet) => {
+            let s = sheet::scale(output.0, output.1)?;
+            let (picture, hits) = sheet::raster(&sheet, s);
+            *SHEET_HITS.lock().unwrap_or_else(|e| e.into_inner()) = Some((s, hits));
+            Some((number, picture, Look::menu(1)))
+        }
+    }
 }
 
 pub(crate) use copy::record;
@@ -706,7 +796,7 @@ mod copy {
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        if let Some((number, picture, look)) = picture(place, d.number, (width, height), look_of) {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -734,7 +824,16 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle => {
+                let mut off = super::SHEET_OFFSET.lock().unwrap_or_else(|e| e.into_inner());
+                let (cx, cy) = (((width - f.Width) / 2) as i32, ((height - f.Height) / 2) as i32);
+                // Kept on the output: the offset itself held to what fits.
+                off.0 = off.0.clamp(-cx, (width - f.Width) as i32 - cx);
+                off.1 = off.1.clamp(-cy, (height - f.Height) as i32 - cy);
+                let (x, y) = ((cx + off.0) as u32, (cy + off.1) as u32);
+                *super::SHEET_PLACE.lock().unwrap_or_else(|e| e.into_inner()) = Some([x, y, f.Width, f.Height, width, height]);
+                (x, y)
+            }
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
         };

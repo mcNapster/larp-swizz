@@ -40,34 +40,31 @@ internal class Toggle : CheckBox
 		base.OnEnabledChanged(e);
 	}
 
+	// A row: the text on the left, a switch on the right, a line under it.
 	protected override void OnPaint(PaintEventArgs e)
 	{
 		Graphics graphics = e.Graphics;
 		graphics.Clear((base.Parent != null) ? base.Parent.BackColor : Look.Back);
 		graphics.SmoothingMode = SmoothingMode.AntiAlias;
-		Rectangle rect = new Rectangle(1, (base.Height - 20) / 2, 20, 20);
-		Color color = ((!base.Enabled) ? Look.Field : ((!base.Checked) ? Look.Field : (hover ? Look.PinkHover : Look.Pink)));
-		using (SolidBrush brush = new SolidBrush(color))
+		Rectangle pill = new Rectangle(base.Width - 52, (base.Height - 26) / 2, 50, 26);
+		Color track = (!base.Enabled) ? Look.Field : (base.Checked ? (hover ? Look.PinkHover : Look.Pink) : Look.Field);
+		using (GraphicsPath p = Look.Round(pill, 13))
 		{
-			graphics.FillRectangle(brush, rect);
-		}
-		using (Pen pen = new Pen(base.Checked ? Look.Cyan : (hover ? Look.Cyan : Look.Line), 1.5f))
-		{
-			graphics.DrawRectangle(pen, rect);
-		}
-		if (base.Checked)
-		{
-			using Pen pen2 = new Pen(Color.White, 2.6f);
-			pen2.StartCap = LineCap.Round;
-			pen2.EndCap = LineCap.Round;
-			pen2.LineJoin = LineJoin.Round;
-			graphics.DrawLines(pen2, new Point[3]
+			using (SolidBrush brush = new SolidBrush(track))
 			{
-				new Point(rect.X + 5, rect.Y + 10),
-				new Point(rect.X + 9, rect.Y + 14),
-				new Point(rect.X + 15, rect.Y + 6)
-			});
+				graphics.FillPath(brush, p);
+			}
+			using Pen pen = new Pen(base.Checked ? track : (hover || Focused ? Look.Cyan : Look.Line), 1.5f);
+			graphics.DrawPath(pen, p);
 		}
-		TextRenderer.DrawText(graphics, Text, Font, new Rectangle(30, 0, base.Width - 30, base.Height), base.Enabled ? Look.Text : Look.Dim, TextFormatFlags.VerticalCenter);
+		int knob = 20;
+		int kx = base.Checked ? (pill.Right - knob - 3) : (pill.X + 3);
+		using (SolidBrush k = new SolidBrush(base.Enabled ? (base.Checked ? Color.White : Color.FromArgb(200, 212, 196)) : Look.Dim))
+		{
+			graphics.FillEllipse(k, kx, pill.Y + 3, knob, knob);
+		}
+		TextRenderer.DrawText(graphics, Text.ToUpperInvariant(), Look.RowFont, new Rectangle(0, 0, base.Width - 64, base.Height), base.Enabled ? Look.Text : Look.Dim, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+		using Pen line = new Pen(Look.Rule, 1f);
+		graphics.DrawLine(line, 0, base.Height - 1, base.Width, base.Height - 1);
 	}
 }

@@ -73,9 +73,7 @@ pub mod id {
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B27ED0E86B4B03;
     pub const PAUSE_CLOCK: u64 = 0x6D40C881B2E5A6F3;
     pub const SET_TIME_SCALE: u64 = 0xAF7AB7A9697D509F;
-    pub const SET_GRAVITY_LEVEL: u64 = 0x469B4D7149A5CD26;
     pub const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2AC92EFD1974D;
-    pub const SET_ALL_RANDOM_PEDS_FLEE_THIS_FRAME: u64 = 0xD0E214F52A3E6759;
 }
 
 /// GTA V's ePopulationType: 7 a mission's own entity.

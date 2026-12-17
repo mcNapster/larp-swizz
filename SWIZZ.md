@@ -18,6 +18,16 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **1.4: new F10 menu and launcher look** (2026-12-16): F10 is a card in Larp Swizz green
+  (`crates/larp-gpu/src/overlay/sheet.rs`, `crates/larp-hle/src/settings/menu.rs`): a bubble for each
+  choice, switches, sliders with a default bubble, names coloured by when a change takes effect (yellow
+  live, blue frame reset, red restart), a Favorites page (X, F or a row's star; `favorites.txt` beside
+  settings.ini), search (`/`), the mouse (click, wheel, drag sliders, drag the heading to move it), the
+  keyboard's keys beside the pad's buttons, Quit game on the System page (pressed twice), HDR outputs
+  drawn in PQ / scRGB at the paper white. The launcher (`swizz-launcher/`) has tabs in a rail, drop-down
+  lists, switches, sliders for numbers, a help box, and its About page credits everyone. Space is the
+  handbrake while driving in the shipped bindings.ini (`Drive.A`; RB is shoot or the middle finger).
+  Gravity and Peds Flee From You are gone (neither worked).
 - **1.3.2: six more VODKA pixel replacements dropped** (2026-12-16): `2d0cace65bc05bb2` (hair strands),
   `64ea0f3428db6a24` and `6539386abadf88c7` (foliage to G-buffer), `43e24028d4a1faef` and `43fc2af1f70920f1`
   (deferred textured), `456f02b52910aabc` (composite indirect blend). VODKA retired them itself in 0.6.1

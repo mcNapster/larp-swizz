@@ -31,9 +31,9 @@ internal class MainForm : Form
 
 	private readonly Dictionary<string, Panel> pageOf = new Dictionary<string, Panel>();
 
-	private readonly List<Button> navButtons = new List<Button>();
+	private readonly TabRail rail = new TabRail();
 
-	private readonly Label help = Look.Label("", Look.Small, Look.Dim);
+	private readonly HelpBox help = new HelpBox();
 
 	private readonly Label status = Look.Label("", Look.Body, Look.Cyan);
 
@@ -109,7 +109,7 @@ internal class MainForm : Form
 		BackColor = Look.Back;
 		ForeColor = Look.Text;
 		Font = Look.Body;
-		base.ClientSize = new Size(980, 680);
+		base.ClientSize = new Size(1040, 780);
 		MinimumSize = new Size(900, 600);
 		base.StartPosition = FormStartPosition.CenterScreen;
 		DoubleBuffered = true;
@@ -127,28 +127,29 @@ internal class MainForm : Form
 		};
 		Panel panel = new Panel
 		{
-			Dock = DockStyle.Left,
-			Width = 200,
-			BackColor = Look.Panel,
-			Padding = new Padding(14, 18, 14, 14)
+			Dock = DockStyle.Top,
+			Height = 60,
+			BackColor = Look.Back,
+			Padding = new Padding(22, 12, 22, 4)
 		};
+		rail.Dock = DockStyle.Fill;
+		panel.Controls.Add(rail);
 		Panel bottom = new Panel();
 		bottom.Dock = DockStyle.Bottom;
-		bottom.Height = 62;
+		bottom.Height = 96;
 		bottom.BackColor = Look.Panel;
-		help.MaximumSize = new Size(560, 0);
-		help.Location = new Point(214, 8);
-		status.Location = new Point(214, 40);
+		help.SetBounds(22, 10, 560, 58);
+		status.Location = new Point(24, 72);
 		bottom.Controls.Add(help);
 		bottom.Controls.Add(status);
 		bottom.Resize += delegate
 		{
-			help.MaximumSize = new Size(Math.Max(200, bottom.Width - 214 - 230), 0);
+			help.Width = Math.Max(200, bottom.Width - 22 - 230);
 		};
 		start = Look.Button("START", strong: true);
 		start.Size = new Size(176, 50);
 		start.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-		start.Location = new Point(bottom.Width - 190, 6);
+		start.Location = new Point(bottom.Width - 190, 14);
 		bottom.Controls.Add(start);
 		bottom.Resize += delegate
 		{
@@ -165,23 +166,11 @@ internal class MainForm : Form
 		base.Controls.Add(panel);
 		base.Controls.Add(bottom);
 		base.Controls.Add(value);
-		int num = 18;
-		string[] array = new string[5] { "Play", "Graphics", "Swizz", "Tools", "About" };
-		foreach (string text in array)
+		rail.Names.AddRange(new string[5] { "Play", "Graphics", "Swizz", "Tools", "About" });
+		rail.Picked += delegate(string page)
 		{
-			Button button = Look.Button("  " + text, strong: false);
-			button.TextAlign = ContentAlignment.MiddleLeft;
-			button.Font = Look.Head;
-			button.SetBounds(14, num, 172, 40);
-			num += 48;
-			string page = text;
-			button.Click += delegate
-			{
-				Show(page);
-			};
-			panel.Controls.Add(button);
-			navButtons.Add(button);
-		}
+			Show(page);
+		};
 		BuildPlay();
 		BuildGraphics();
 		WireHdr();
@@ -219,14 +208,9 @@ internal class MainForm : Form
 			value.Visible = false;
 		}
 		pageOf[name].Visible = true;
-		foreach (Button navButton in navButtons)
-		{
-			bool flag = navButton.Text.Trim() == name;
-			navButton.BackColor = (flag ? Look.Pink : Look.Field);
-			navButton.ForeColor = (flag ? Color.White : Look.Text);
-			navButton.FlatAppearance.BorderColor = (flag ? Look.Pink : Look.Line);
-		}
-		help.Text = "";
+		rail.Selected = name;
+		rail.Invalidate();
+		help.Set("", "");
 	}
 
 	private Panel Page(string name, string title)
@@ -235,8 +219,12 @@ internal class MainForm : Form
 		panel.Dock = DockStyle.Fill;
 		panel.AutoScroll = true;
 		panel.BackColor = Look.Back;
+		Look.DarkScroll(panel);
+		Label caption = Look.Label("LARP SWIZZ SETTINGS", Look.Small, Look.Cyan);
+		caption.Location = new Point(1, 0);
+		panel.Controls.Add(caption);
 		Label label = Look.Label(title, Look.Big, Look.Text);
-		label.Location = new Point(0, 0);
+		label.Location = new Point(0, 14);
 		panel.Controls.Add(label);
 		pages.Controls.Add(panel);
 		pageOf[name] = panel;
@@ -247,22 +235,32 @@ internal class MainForm : Form
 	{
 		c.Enter += delegate
 		{
-			help.Text = title + ": " + text;
+			help.Set(title, text);
 		};
 		c.MouseEnter += delegate
 		{
-			help.Text = title + ": " + text;
+			help.Set(title, text);
 		};
 	}
 
+	// A row: the name on the left, the control at the row's right end, a line under it.
 	private int Row(Panel p, int y, string label, Control c, int width)
 	{
-		Label label2 = Look.Label(label, Look.Body, Look.Text);
-		label2.Location = new Point(0, y + 4);
-		c.SetBounds(220, y, width, 26);
+		Label label2 = Look.Label(label.ToUpperInvariant(), Look.RowFont, Look.Text);
+		label2.Location = new Point(0, y + 11);
+		int h = (c is ComboBox) ? 32 : 26;
+		if (c is ComboBox)
+		{
+			width = Math.Max(width, (c is Picker) ? 300 : 260);
+		}
+		c.SetBounds(Look.RowW - width, y + (44 - h) / 2, width, h);
+		Panel line = new Panel();
+		line.BackColor = Look.Rule;
+		line.SetBounds(0, y + 43, Look.RowW, 1);
 		p.Controls.Add(label2);
 		p.Controls.Add(c);
-		return y + 36;
+		p.Controls.Add(line);
+		return y + 44;
 	}
 
 	// HDR: the game's settings.ini key `hdr` (the same as F10's HDR row).
@@ -355,7 +353,7 @@ internal class MainForm : Form
 		gameBox.Text = store.Get("game_exe", GuessGame());
 		Button button = Look.Button("Change", strong: false);
 		y = Row(panel, y, "Game", gameBox, 380);
-		button.SetBounds(610, y - 36, 90, 26);
+		button.SetBounds(Look.RowW + 8, y - 35, 90, 26);
 		panel.Controls.Add(button);
 		button.Click += delegate
 		{
@@ -448,7 +446,7 @@ internal class MainForm : Form
 		};
 		closeBox = Look.Check("Close this launcher when the game starts");
 		closeBox.Checked = store.Get("close_on_start", "on") == "on";
-		closeBox.Location = new Point(220, y + 6);
+		closeBox.Location = new Point(0, y);
 		panel.Controls.Add(closeBox);
 		y += 44;
 		Label label = Look.Label("Picture and frame-rate options are on the Graphics page. F10 in the game shows the same options, F9 the performance panel.", Look.Small, Look.Dim);
@@ -530,7 +528,6 @@ internal class MainForm : Form
 				panel.Controls.Add(label2);
 				num += 38;
 			}
-			ComboBox c = Look.Combo();
 			List<string> list = new List<string>(option.Values);
 			if (!list.Contains(option.Value))
 			{
@@ -540,6 +537,7 @@ internal class MainForm : Form
 			{
 				list.Add(option.Value);
 			}
+			ComboBox c = Picker.Numeric(list.ToArray()) ? new Picker { AsSlider = true } : Look.Combo();
 			c.Items.AddRange(list.ToArray());
 			c.SelectedItem = option.Value;
 			Option opt = option;
@@ -579,7 +577,7 @@ internal class MainForm : Form
 		developerBox.Checked = (developerSetting = DeveloperMode());
 		developerBox.Location = new Point(0, num);
 		panel.Controls.Add(developerBox);
-		num += 40;
+		num += 44;
 		Help(developerBox, "Developer Mode", "A Windows setting (Settings, System, For developers). With it on, larp turns off the graphics driver's background shader recompiling, one cause of random hitches. Changing it asks Windows for permission once.");
 		developerBox.CheckedChanged += delegate
 		{
@@ -603,49 +601,49 @@ internal class MainForm : Form
 		}
 		keroseneBox.Location = new Point(0, num);
 		panel.Controls.Add(keroseneBox);
-		num += 40;
+		num += 44;
 		Help(keroseneBox, "Kerosene", "The Kerosene mod menu (built from source). Off: its loader file in bin is renamed so the game starts without it.");
 		bindFastBox = Look.Check("Bind-fast (less CPU work per draw)");
 		bindFastBox.Checked = store.Get("bind_fast", "on") == "on";
 		bindFastBox.Location = new Point(0, num);
 		panel.Controls.Add(bindFastBox);
-		num += 40;
+		num += 44;
 		Help(bindFastBox, "Bind-fast", "A pipeline's bindings are noted once per list instead of checked at every draw (LARP_BIND_FAST, from SHADDER and larp-dilih).");
 		hitchBox = Look.Check("Hitch logger (every frame over 50 ms in the log, with what it waited on)");
 		hitchBox.Checked = store.Get("hitch_log", "off") == "on";
 		hitchBox.Location = new Point(0, num);
 		panel.Controls.Add(hitchBox);
-		num += 40;
+		num += 44;
 		Help(hitchBox, "Hitch logger", "Writes a line to logs\\play.log for each frame of 50 ms or more: textures, pipelines, the card or the game's own work. Costs next to nothing.");
 		weatherBox = Look.Check("Weather fix: rain, storms and seasons come back (sov87)");
 		weatherBox.Checked = store.Get("weather_fix", "on") == "on";
 		weatherBox.Location = new Point(0, num);
 		panel.Controls.Add(weatherBox);
-		num += 40;
+		num += 44;
 		Help(weatherBox, "Weather fix", "sov87's dynamic weather fix (as GimzzyLarp ships it): weather a mission or script left stuck is released, missing seasonal weather types are mapped, and the season follows the story. Game build 1.0.2.1 only; nothing is changed if the game's code differs. Off: LARP_WEATHER_FIX=0.");
 		dpiBox = Look.Check("Sharp window at Windows scaling: real pixels, no stretching (test)");
 		dpiBox.Checked = store.Get("dpi_aware", "off") == "on";
 		dpiBox.Location = new Point(0, num);
 		panel.Controls.Add(dpiBox);
-		num += 40;
+		num += 44;
 		Help(dpiBox, "Sharp window", "With Windows display scaling above 100 % (yours is 125 %), Windows stretches the game's window as a picture: softer, and never shown straight to the screen. On: the window uses the screen's real pixels, so it is sharp but looks smaller; choose a bigger resolution on the Play page to match. Borderless fullscreen then covers your whole screen at its real size. LARP_DPI_AWARE=1.");
 		rrSpecBox = Look.Check("Ray Reconstruction: reflections by view angle (test)");
 		rrSpecBox.Checked = store.Get("rr_spec_envbrdf", "off") == "on";
 		rrSpecBox.Location = new Point(0, num);
 		panel.Controls.Add(rrSpecBox);
-		num += 40;
+		num += 44;
 		Help(rrSpecBox, "RR reflections by view angle", "Only with the upscaler on dlss-rr. Gives Ray Reconstruction the surface's reflectance at the angle you see it from, as NVIDIA's guide asks, instead of the head-on value. Should even out contrast on roads, floors, walls and water seen at an angle. LARP_RR_SPEC_ENVBRDF.");
 		reactiveBox = Look.Check("Particle mask for DLSS and FSR: smoke, fire, spray without blobs (test)");
 		reactiveBox.Checked = store.Get("auto_reactive", "off") == "on";
 		reactiveBox.Location = new Point(0, num);
 		panel.Controls.Add(reactiveBox);
-		num += 40;
+		num += 44;
 		Help(reactiveBox, "Particle mask", "The game gives the upscaler (DLSS or FSR) no mask for its see-through particles, so it blends smoke, fire and water spray with old frames into blobs. This makes one: the picture before the particles is compared with the picture after. LARP_DLSS_AUTO_REACTIVE.");
 		reactiveShowBox = Look.Check("Show the particle mask (magenta tint, for checking)");
 		reactiveShowBox.Checked = store.Get("auto_reactive_show", "off") == "on";
 		reactiveShowBox.Location = new Point(24, num);
 		panel.Controls.Add(reactiveShowBox);
-		num += 40;
+		num += 44;
 		Help(reactiveShowBox, "Show the mask", "Tints what the particle mask covers in magenta, to see that it takes the smoke and spray and leaves roads, cars and buildings. Turn it off to play. LARP_DLSS_REACTIVE_SHOW.");
 		precompileBox = Look.Check("Prepare shaders and pipelines before the game starts, when needed");
 		precompileBox.Checked = store.Get("precompile", "on") == "on";
@@ -880,13 +878,13 @@ internal class MainForm : Form
 	{
 		Panel panel = Page("About", "About");
 		string text = (File.Exists(Path.Combine(Package.Root, "version.txt")) ? File.ReadAllText(Path.Combine(Package.Root, "version.txt")).Trim() : "");
-		string text2 = "Larp Swizz " + text + "\r\n\r\nCNF's larp with swizz's fixes for stutter, hitches, shadows and NVIDIA cards, and fixes ported from larp-dilih, SHADDER, larp-winner, Yahiake's larp and harp. This launcher is Larp Swizz's own.\r\n\r\nBuilt on larp (gamingwithhomie) and VIctory (Marvisak), and the work of CNF, DropItLikeItsHot (RicerBoy), Nerr, Darner, Gimzzy, TrustNo1, shadder6, AvixWinner, Yahiake, hunch and LarpCity's contributors. CREDITS.md in this folder names every part and where it came from.\r\n\r\nGPL-3.0-or-later. No game files are included: you need your own copy of the game. Not affiliated with or endorsed by the game's publisher, Microsoft, NVIDIA or AMD.";
+		string text2 = "Larp Swizz " + text + "\r\n\r\nThis is a Frankenstein build: pieces of many people's work stitched together and kept alive. Credits to everyone whose work is in it:\r\n\r\nCNF \u00b7 gamingwithhomie (larp) \u00b7 Marvisak (VIctory) \u00b7 DropItLikeItsHot / RicerBoy \u00b7 Nerr \u00b7 Darner (tyr0nsur, TrustNo1, cafe) \u00b7 Gimzzy \u00b7 shadder6 (SHADDER) \u00b7 larp-dilih \u00b7 AvixWinner (larp-winner) \u00b7 Yahiake \u00b7 hunch (harp) \u00b7 skuza-oss (VODKA) \u00b7 fixafail (Legend) \u00b7 cuddlyblanket (larp-frontier) \u00b7 SenorFinn (Golden Hour) \u00b7 sov87 \u00b7 zeldapkmn \u00b7 ZiZc3 (VI-Patch) \u00b7 iPixzl \u00b7 SFL-Larp \u00b7 brunofgmag \u00b7 ZerefDragnee1l \u00b7 yyc160 \u00b7 LarpCity's contributors \u00b7 ACDevkit (Kerosene) \u00b7 AMD and NVIDIA's open SDKs.\r\n\r\nCREDITS.md in this folder says which part came from whom. GPL-3.0-or-later. No game files are included: you need your own copy of the game. Not affiliated with or endorsed by the game's publisher, Microsoft, NVIDIA or AMD.";
 		Label label = Look.Label(text2, Look.Body, Look.Text);
 		label.MaximumSize = new Size(680, 0);
 		label.Location = new Point(0, 50);
 		panel.Controls.Add(label);
 		Button button = Look.Button("Open CREDITS.md", strong: false);
-		button.SetBounds(0, 330, 200, 34);
+		button.SetBounds(0, 50 + label.GetPreferredSize(new Size(680, 0)).Height + 18, 200, 34);
 		panel.Controls.Add(button);
 		button.Click += delegate
 		{

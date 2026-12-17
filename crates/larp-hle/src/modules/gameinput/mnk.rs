@@ -1206,6 +1206,12 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // F10 open: the arrow, whatever else would hide it.
+    if MENU_OPEN.load(Relaxed) && message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT {
+        // SAFETY: plain Win32 calls on the window's thread; a system cursor.
+        unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        return Some(1);
+    }
     // A pad in use and the window fullscreen: no cursor (`padcursor`).
     if let Some(answer) = super::padcursor::window_message(hwnd, message, lparam) {
         return Some(answer);

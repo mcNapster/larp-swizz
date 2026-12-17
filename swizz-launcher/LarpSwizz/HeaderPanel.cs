@@ -40,7 +40,7 @@ internal class HeaderPanel : Panel
 		}
 		using (SolidBrush brush3 = new SolidBrush(Look.Cyan))
 		{
-			graphics.DrawString("GTA VI on PC, the Xbox Series build through larp", Look.Body, brush3, 128f, 60f);
+			graphics.DrawString("Florida Man on PC, the Xbox Series build through larp", Look.Body, brush3, 128f, 60f);
 		}
 		using LinearGradientBrush brush4 = new LinearGradientBrush(new Rectangle(0, clientRectangle.Bottom - 2, Math.Max(1, clientRectangle.Width), 2), Look.Cyan, Look.Pink, LinearGradientMode.Horizontal);
 		graphics.FillRectangle(brush4, 0, clientRectangle.Bottom - 2, clientRectangle.Width, 2);

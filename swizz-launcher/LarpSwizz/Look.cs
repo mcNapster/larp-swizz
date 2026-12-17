@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
 namespace LarpSwizz;
@@ -25,6 +26,46 @@ internal static class Look
 
 	public static readonly Color Cyan = Color.FromArgb(158, 232, 20);
 
+	// The card the pages sit on, and the line between rows.
+	public static readonly Color Card = Color.FromArgb(12, 16, 12);
+
+	public static readonly Color Rule = Color.FromArgb(30, 40, 28);
+
+	// Rows are this wide; the controls stand at their right end.
+	public const int RowW = 680;
+
+	[System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+	private static extern int SetWindowTheme(System.IntPtr hwnd, string app, string idList);
+
+	// Dark scroll bars on a scrolling panel (Windows 10 1809 and later; nothing elsewhere).
+	public static void DarkScroll(Control c)
+	{
+		c.HandleCreated += delegate
+		{
+			try
+			{
+				SetWindowTheme(c.Handle, "DarkMode_Explorer", null);
+			}
+			catch
+			{
+			}
+		};
+	}
+
+	public static readonly Font RowFont = new Font("Segoe UI Semibold", 10f);
+
+	public static GraphicsPath Round(Rectangle r, int radius)
+	{
+		GraphicsPath p = new GraphicsPath();
+		int d = System.Math.Max(1, System.Math.Min(2 * radius, System.Math.Min(r.Width, r.Height)));
+		p.AddArc(r.X, r.Y, d, d, 180f, 90f);
+		p.AddArc(r.Right - d, r.Y, d, d, 270f, 90f);
+		p.AddArc(r.Right - d, r.Bottom - d, d, d, 0f, 90f);
+		p.AddArc(r.X, r.Bottom - d, d, d, 90f, 90f);
+		p.CloseFigure();
+		return p;
+	}
+
 	public static readonly Font Title = new Font("Segoe UI", 22f, FontStyle.Bold);
 
 	public static readonly Font Head = new Font("Segoe UI Semibold", 11f);
@@ -50,7 +91,8 @@ internal static class Look
 
 	public static Button Button(string text, bool strong)
 	{
-		Button button = new Button();
+		RoundButton button = new RoundButton();
+		button.Strong = strong;
 		button.Text = text;
 		button.FlatStyle = FlatStyle.Flat;
 		button.Cursor = Cursors.Hand;
@@ -65,27 +107,7 @@ internal static class Look
 
 	public static ComboBox Combo()
 	{
-		ComboBox c = new ComboBox();
-		c.DropDownStyle = ComboBoxStyle.DropDownList;
-		c.FlatStyle = FlatStyle.Flat;
-		c.BackColor = Field;
-		c.ForeColor = Text;
-		c.Font = Body;
-		c.DrawMode = DrawMode.OwnerDrawFixed;
-		c.ItemHeight = 20;
-		c.DrawItem += delegate(object s, DrawItemEventArgs e)
-		{
-			bool flag = (e.State & DrawItemState.Selected) != 0 && (e.State & DrawItemState.ComboBoxEdit) == 0;
-			using (SolidBrush brush = new SolidBrush(flag ? Pink : Field))
-			{
-				e.Graphics.FillRectangle(brush, e.Bounds);
-			}
-			if (e.Index >= 0)
-			{
-				TextRenderer.DrawText(e.Graphics, c.Items[e.Index].ToString(), Body, e.Bounds, flag ? Color.White : Text, TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
-			}
-		};
-		return c;
+		return new Dropdown();
 	}
 
 	public static TextBox Box()
@@ -107,11 +129,7 @@ internal static class Look
 		c.BackColor = Back;
 		c.Cursor = Cursors.Hand;
 		c.AutoSize = false;
-		c.Size = new Size(TextRenderer.MeasureText(text, Body).Width + 40, 28);
-		c.TextChanged += delegate
-		{
-			c.Width = TextRenderer.MeasureText(c.Text, Body).Width + 40;
-		};
+		c.Size = new Size(RowW, 44);
 		return c;
 	}
 }
