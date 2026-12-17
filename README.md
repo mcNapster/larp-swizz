@@ -1,8 +1,9 @@
 # Larp Swizz
 
-**Version 1.2** (2026-12-14). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+**Version 1.4** (2026-12-16). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
 shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
-bottom). `SWIZZ.md` lists the 1.0 changes, `docs/SWITCHES.md` the `LARP_*` switches.
+bottom). A Frankenstein build, and proud of it. `SWIZZ.md` lists every change, `docs/SWITCHES.md`
+the `LARP_*` switches.
 
 A compatibility layer that runs an Xbox Series title natively on Windows from files the user
 supplies.
@@ -20,7 +21,8 @@ It is not affiliated with or endorsed by the game's developer or publisher.
    build stop the graphics driver's background shader recompiling, which costs frames while you drive.
 4. Press **START**. The first start prepares shaders and pipelines (several minutes); later starts
    only prepare what changed.
-5. In game: F10 opens the settings menu, F9 the performance panel, F5 the Kerosene menu.
+5. In game: F10 opens the settings menu (mouse, keyboard or pad), F9 the performance panel, F5 the
+   Kerosene menu.
 
 Saves and settings stay in the extracted folder (`data\`). To update, extract a new release over the
 old folder (or into a new one and move `data\` and `cache\` over).
@@ -30,20 +32,57 @@ AMD cards get FSR 4 / FSR 3.1 upscaling and FSR frame generation automatically; 
 
 ## The launcher
 
-The old launcher is gone: `larpswizz.exe` is now Larp Swizz's own launcher (black and green, five
-pages). Its settings are in `LarpSwizz.ini` beside it.
+`larpswizz.exe` is Larp Swizz's own launcher ("Florida Man on PC"), in black and green: tabs along
+the top, each setting on its own row with its control at the right end, and a box at the bottom that
+says what the setting under the mouse does. Its settings are in `LarpSwizz.ini` beside it.
 
 - **Play:** the game's exe, resolution (your screen's size first), Window or Fullscreen (borderless),
-  Xbox Series X or S, DLSS preset (M, L, K, J), which sharpener DLSS uses (NIS or CAS), and HDR.
-- **Graphics:** every option of the game's `settings.ini`, with what each one does. Upscaler, render
-  scale (Upscaler mode: DLAA, 0.9 down to Ultra Performance), sharpening, frame generation and so on.
-- **Swizz:** Windows Developer Mode, Kerosene on or off, bind-fast, the hitch logger, the weather fix,
-  the sharp window (see below), the particle mask for DLSS and FSR, shader preparation, owned add-ons.
+  Xbox Series X or S, DLSS preset (M, L, K, J), which sharpener DLSS uses (NIS or CAS), and HDR, as
+  drop-down lists.
+- **Graphics:** every option of the game's `settings.ini` as a drop-down list (number options such as
+  sharpening as sliders), with what each one does.
+- **Swizz:** switches for Windows Developer Mode, Kerosene, bind-fast, the hitch logger, the weather
+  fix, the sharp window, the particle mask and shader preparation; owned add-ons.
 - **Tools:** prepare shaders now, open the logs, zip the logs for a bug report (your Windows user name
   taken out), desktop shortcut, and a box for extra `LARP_*` test switches.
-- **About:** version and credits.
+- **About:** what this build is, and credits to everyone whose work is in it.
 
 The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
+
+## What's new in 1.4
+
+**A new F10 menu**
+- A card in Larp Swizz green. Every choice is a bubble you click, on/off settings are switches, and
+  number settings are sliders with a **default** bubble (showing the number the game uses).
+- A setting's name is coloured by when a change takes effect: **yellow** at once, **blue** after a
+  frame reset, **red** at the next start, **orange** when an environment variable fixes it.
+- **Favorites** (the first page): X on the pad, F on the keyboard, or a row's star adds or takes out
+  a setting, from any page. Kept in `favorites.txt` beside settings.ini.
+- **Search**: `/` or a click on the box, then type; the results come from every page.
+- **Mouse**: click tabs, rows, bubbles, switches and buttons, drag sliders, scroll with the wheel,
+  and drag the heading to move the menu. The cursor shows as the menu opens.
+- Left and Right change a value at once (a setting that resets the frame waits until you stop
+  pressing). The footer shows each pad button with its key (A / Enter, B / Esc, X / F, LB RB / Tab).
+- **System** page (was Share): export and import settings, and **Quit game** (press it twice).
+- On an HDR screen the menu is drawn in HDR at the game's paper white, so its colours are right.
+
+**Controls**
+- Space is the handbrake while driving in the shipped `bindings.ini` (`Drive.A = Space`). In the
+  game's default layout the handbrake is A; RB is shoot, or the middle finger with no weapon out.
+  If you keep your own `bindings.ini`, change `Drive.RB = Space` to `Drive.A = Space`.
+- Gravity and Peds Flee From You are gone from the World page (neither worked).
+
+## What's new in 1.3 (1.3.1, 1.3.2)
+
+- Burning trees no longer leave stretched slabs in the sky: vertex and mesh loops that wait on a
+  whole wave get the same iteration limit as compute ones.
+- Ported from Legend v0.3.3: the local-shadow classifier, the lamp shadow-atlas fixes and the GI Ultra
+  reflection fix.
+- **1.3.1**: no blocky white or pink squares in lamp-lit haze indoors (clubs, garages). One shader
+  replacement that came with VODKA's files (`6697dff15287e544`, the lamp-lit fog) is removed; VODKA
+  retired it too.
+- **1.3.2**: six more VODKA pixel-shader replacements (hair, foliage, textured objects) are removed,
+  as VODKA did in its 0.6.1: on NVIDIA cards they skip a fix of the translator.
 
 ## What's new in 1.2
 
@@ -146,23 +185,35 @@ and checked by screenshots; what made the game slower or changed the picture was
   subtract, half-float conversion rewritten (checked on all 2^32 inputs), cube map LOD clamp (#3832).
 - Video memory budget fix (PR 727) and a 9.5 GiB shared-memory threshold.
 
-## The Larp Swizz menu (F10)
+## The F10 menu
 
-larp's own F10 menu now has four more pages after Share: **Perf**, **Player**, **Vehicle** and
-**World**. They run inside the game through its own script functions, called straight from larp (no
-extra DLL), and work with or without Kerosene loaded. Choices are kept in `swizz.ini` beside
-settings.ini. Tab or Left/Right changes page, Up/Down moves, Enter changes or runs, Esc closes.
+F10 opens and closes it; while it is open the game gets no input. Pages: **Favorites**, **Picture**
+(the game's settings), Larp Swizz's **Perf**, **Player**, **Vehicle**, **Screen** and **World**,
+**Controls** (your `bindings.ini` keys, changed in the game), **System** (export, import, quit) and
+**Untested** (settings the game reads whose effect on PC is not known). The Larp Swizz pages run inside
+the game through its own script functions, called straight from larp (no extra DLL), with or without
+Kerosene loaded; their choices are kept in `swizz.ini` beside settings.ini.
+
+| | Pad | Keyboard | Mouse |
+|---|---|---|---|
+| Move | D-pad, left stick | arrows | hover, wheel |
+| Change | Left/Right, A | Left/Right, Enter | click a bubble, switch or slider |
+| Favorite | X | F | click the star |
+| Page | LB, RB | Tab, Page Up/Down | click a tab |
+| Search | | `/` | click the box |
+| Close | B | Esc | |
+| Move the menu | | | drag the heading |
 
 - **Perf**: Smoke Opacity (100 / 75 / 50 / 25 %, or Auto: thinner only while the frame rate drops below
-  your normal), Smoke Distance Fade (far smoke dissolves), Fire Guard (watches the frame rate: when it stays under the target for 2 s, fires and smoke
-  past 30 m are cleared), Fire Limit, Fire Time Limit, No Car Fires, No Chain Explosions, Wreck Cleanup
-  (wrecks and bodies 10 to 120 m away, once off screen that long), Bullet Impact Size, Traffic and
-  Pedestrian Density, Clear Fire Now.
+  your normal), Smoke Distance Fade (far smoke dissolves), Fire Guard (watches the frame rate: when it
+  stays under the target for 2 s, fires and smoke past 30 m are cleared), Fire Limit, Fire Time Limit,
+  No Car Fires, No Chain Explosions, Wreck Cleanup (wrecks and bodies 10 to 120 m away, once off screen
+  that long), Bullet Impact Size, Traffic and Pedestrian Density, Clear Fire Now.
 - **Player**: God Mode, Never Wanted, Unlimited Stamina, No Ragdoll, Police Ignore You, Everyone
   Ignores You, Invisible, Heal, Clear Wanted Level.
 - **Vehicle**: Indestructible, Auto Repair, Keep Clean, Repair Now, Boost, Stop Dead.
-- **World**: Game Speed (slow motion), Freeze Clock, Set 07:00 / 12:00 / 19:00 / 00:00, Gravity, No
-  Random Police, Peds Flee From You, Clear Area.
+- **World**: Game Speed (slow motion), Freeze Clock, Set 07:00 / 12:00 / 19:00 / 00:00, No Random
+  Police, Clear Area.
 
 `play.log` has `swizz` lines for what the menu does. `LARP_SWIZZ_MENU=0` leaves the game alone.
 Use either these fire settings or Kerosene's, not both at once.
@@ -254,7 +305,9 @@ who wrote it. In short:
   (mouse and keyboard), **SHADDER** by **shadder6**, **Gimzzy**, **AvixWinner** (larp-winner),
   **Yahiake**, **Skodar** (Skodar frame generation), **DelusionalWizard** (DelusionFix), **hunch**
   (harp), **cuddlyblanket** and **mythical** (larp-frontier), the **GhostX** authors,
-  **LovelyCrybaby** (thanos-larp), the larp-dan authors, and **sov87** (the weather fix).
+  **LovelyCrybaby** (thanos-larp), the larp-dan authors, **sov87** (the weather fix), **skuza-oss**
+  (VODKA), **fixafail** (Legend), **SenorFinn** (Golden Hour), **zeldapkmn**, **ZiZc3** (VI-Patch)
+  and **iPixzl**.
 - **ACDevkit** and the Kerosene contributors for **Kerosene** (MIT), with ViceHook.
 - **Ethan Aldrich** for **ViceHook** (MIT): the Larp Swizz menu binds the game's natives and runs its
   tick the way ViceHook does, rewritten in larp; its features follow Kerosene's tested calls.
