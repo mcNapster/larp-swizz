@@ -18,6 +18,11 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **1.3.2: six more VODKA pixel replacements dropped** (2026-12-16): `2d0cace65bc05bb2` (hair strands),
+  `64ea0f3428db6a24` and `6539386abadf88c7` (foliage to G-buffer), `43e24028d4a1faef` and `43fc2af1f70920f1`
+  (deferred textured), `456f02b52910aabc` (composite indirect blend). VODKA retired them itself in 0.6.1
+  (`retired_shaders.rs`): on NVIDIA their constant reads bypass the USER_ZERO fix (black objects, red foliage
+  flicker, trees swapping models). Our translation runs instead. Tour 54.5 fps (1.3.1: 54.7).
 - **1.3.1: no squares in lamp-lit haze** (2026-12-16): the package no longer ships the ready-made
   `bin\shader-replace\6697dff15287e544.compute.dxil` (the title's
   `CS_GatherRaymarchedLocalLightsClassified16`, which lights fog and haze by lamps in 16-pixel tiles).
