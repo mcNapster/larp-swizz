@@ -483,6 +483,11 @@ pub fn wait_for_previous() {
     }
 }
 
+/// (swizz) The F10 menu's Quit and Restart: the game ended as it ends itself ([`end`]).
+pub(crate) fn end_now() {
+    end();
+}
+
 fn end() {
     // The end-of-run summary lines (TerminateProcess runs no exit functions; cnf-extras).
     let _ = std::panic::catch_unwind(crate::hookguard::exit_summary);

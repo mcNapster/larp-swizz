@@ -217,7 +217,7 @@ fn grid_gradient(native: &NativeProgram) -> Option<[(usize, u32); 6]> {
 
 /// Whether `i` may write VGPR `r` (by encoding; memory loads counted as writing four
 /// registers, so that a doubt never makes a match).
-fn writes_vgpr(i: &gfx10::Instruction, r: u32) -> bool {
+pub(super) fn writes_vgpr(i: &gfx10::Instruction, r: u32) -> bool {
     let Some(&w) = i.words.first() else {
         return false;
     };
@@ -422,10 +422,12 @@ fn heat_haze_patch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// replacement. Empty with none set, without decoding anything.
 pub(crate) fn patches(native: &NativeProgram) -> Vec<(usize, u32)> {
     let strips = asked();
-    if strips == Strips::default() {
-        return Vec::new();
+    // (larp-swizz) and the rain beads asked for (`super::rainbeads`)
+    let mut out = super::rainbeads::patches(native);
+    if strips != Strips::default() {
+        out.extend(patches_with(native, strips));
     }
-    patches_with(native, strips)
+    out
 }
 
 /// Writes `patches` into `code`.

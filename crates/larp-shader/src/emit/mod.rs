@@ -124,6 +124,8 @@ mod sampler;
 mod shader;
 /// (larp-swizz, kept with VODKA's translator) our screen-effect strips.
 pub(crate) mod strips;
+/// (larp-swizz) the white rain beads left out (`LARP_RAIN_BEADS=off`).
+pub(crate) mod rainbeads;
 mod threading;
 pub mod validator;
 mod wave;

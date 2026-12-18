@@ -1,6 +1,6 @@
 # Larp Swizz
 
-**Version 1.6** (2026-12-18). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+**Version 1.6.1** (2026-12-18). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
 shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
 bottom). A Frankenstein build, and proud of it. `SWIZZ.md` lists every change, `docs/SWITCHES.md`
 the `LARP_*` switches.
@@ -48,6 +48,23 @@ says what the setting under the mouse does. Its settings are in `LarpSwizz.ini` 
 - **About:** what this build is, and credits to everyone whose work is in it.
 
 The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
+
+## What's new in 1.6.1
+
+**Rain beads**
+- New **Rain Beads** row (F10 > Screen): *game*, *upright* or *off*. In rain the game draws beads on
+  cars, leaves, grass and skin that come out as hard white dots. *Upright* takes them off every
+  surface that does not face up (car doors, sides and backs, most leaves) and keeps them on ground and
+  roofs, so puddles and wet road reflections stay. *Off* takes them off everywhere, but the game marks
+  puddles and night road reflections the same way, so some of those go too. Takes effect at the next
+  start; only the 64 wet-surface shaders are translated again. The Swizz preset sets *upright*.
+
+**F10 System page**
+- **Save profile** takes any number of profiles with names you type (+ New, Enter saves, Esc cancels);
+  **Load profile** lists every saved profile, then the presets.
+- **Restart game** starts one game however many times it is pressed; **Quit** closes at once (about
+  1.5 s, was 8).
+- System rows can be favourites and show in search.
 
 ## What's new in 1.6
 
@@ -262,7 +279,7 @@ and checked by screenshots; what made the game slower or changed the picture was
 
 F10 opens and closes it; while it is open the game gets no input. Pages: **Favorites**, **Picture**
 (the game's settings, plus texture filtering, vibrance, detail sharpening, contrast and warm / cool), Larp Swizz's **Perf**, **Player**, **Vehicle**, **Screen** and **World**,
-**Controls** (your `bindings.ini` keys, changed in the game), **System** (export, import, quit) and
+**Controls** (your `bindings.ini` keys, changed in the game), **System** (profiles, presets, restart, quit) and
 **Untested** (settings the game reads whose effect on PC is not known). The Larp Swizz pages run inside
 the game through its own script functions, called straight from larp (no extra DLL), with or without
 Kerosene loaded; their choices are kept in `swizz.ini` beside settings.ini.
@@ -285,6 +302,8 @@ Kerosene loaded; their choices are kept in `swizz.ini` beside settings.ini.
 - **Player**: God Mode, Never Wanted, Unlimited Stamina, No Ragdoll, Police Ignore You, Everyone
   Ignores You, Invisible, Heal, Clear Wanted Level.
 - **Vehicle**: Indestructible, Auto Repair, Keep Clean, Repair Now, Boost, Stop Dead.
+- **Screen**: leave out screen effects (depth of field, heat haze, lens overlay and more), and Rain Beads
+  (game / upright / off).
 - **World**: Game Speed (slow motion), Freeze Clock, Set 07:00 / 12:00 / 19:00 / 00:00, No Random
   Police, Clear Area.
 

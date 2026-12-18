@@ -49,6 +49,11 @@ const SCREEN_VARS: [(&str, &str); 7] = [
     ("no_screen_overlay", "LARP_NO_SCREEN_OVERLAY"),
 ];
 
+/// (swizz) The white rain beads: the game's, cleared on upright surfaces, or off everywhere
+/// (`LARP_RAIN_BEADS`, read when the wet-weathering shaders translate: `larp_shader`
+/// `emit::rainbeads`).
+pub const RAIN_BEADS: &[&str] = &["game", "upright", "off"];
+
 /// As bindings.ini says, on, or off.
 pub const FILE_ON_OFF: &[&str] = &["as bindings.ini", "on", "off"];
 
@@ -124,7 +129,7 @@ pub const PAGES: &[PageDef] = &[
     },
     PageDef {
         name: "Screen",
-        about: "Screen effects to leave out (from VODKA, Darner and VI-Patch). Each takes effect at the next start; a launch variable set by hand wins.",
+        about: "Screen effects to leave out (from VODKA, Darner and VI-Patch), and the rain beads. Each takes effect at the next start; a launch variable set by hand wins.",
         items: &[
             t("no_dof", "No Depth of Field", "Everything stays in focus: the blur behind and in front of what the camera looks at is left out (LARP_NO_DOF). Next start; only those shaders translate again."),
             t("no_vignette", "No Vignette", "No darkened screen corners in the final picture (LARP_NO_VIGNETTE). Next start."),
@@ -133,6 +138,7 @@ pub const PAGES: &[PageDef] = &[
             t("no_heat_haze", "No Heat Haze", "(from VODKA) No heat shimmer over hot ground, fires and exhausts: the game's own no-haze path, the sky and air left as they are (LARP_NO_HEAT_HAZE). Next start."),
             t("no_lens_flare", "No Lens Flare", "No lens flares from the sun and lights (LARP_NO_LENS_FLARE). Next start."),
             t("no_screen_overlay", "No Screen Overlay", "No whole-screen dirt and lens texture blended over the picture (LARP_NO_SCREEN_OVERLAY). Next start."),
+            l("rain_beads", "Rain Beads", "The white rain beads on cars, leaves, grass and skin. Game: as drawn. Upright: gone from surfaces that do not face up (car sides and backs, most leaves), kept on ground and roofs so puddles and wet road reflections stay. Off: gone everywhere, but the game marks puddles and night road reflections the same way, so some go too (LARP_RAIN_BEADS). Next start; only the wet-surface shaders translate again.", RAIN_BEADS),
         ],
     },
     PageDef {
@@ -212,6 +218,12 @@ pub fn load(dir: &std::path::Path) {
             unsafe { std::env::set_var(var, "1") };
             println!("swizz          screen: {var}=1 ({key})");
         }
+    }
+    let at = lookup(&v.chosen, "rain_beads");
+    if at > 0 && at < RAIN_BEADS.len() && std::env::var_os("LARP_RAIN_BEADS").is_none() {
+        // SAFETY: at settings load, before the title's threads and any translation.
+        unsafe { std::env::set_var("LARP_RAIN_BEADS", RAIN_BEADS[at]) };
+        println!("swizz          rain beads: LARP_RAIN_BEADS={} (rain_beads)", RAIN_BEADS[at]);
     }
     apply_smoke(&v.chosen);
     v.path = Some(path);

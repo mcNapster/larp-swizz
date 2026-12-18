@@ -96,6 +96,30 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
+/// (swizz) `LARP_SHADER_NAMES_OUT=FILE`: each shader's hash, stage and the program name its
+/// container keeps, a line each (`hash<TAB>name<TAB>stage`, the format `LARP_SHADER_NAMES`
+/// reads), as the title first makes a pipeline with it. To find a program by what it draws.
+fn names_out(stage: &str, hash: &str, bytes: &[u8]) {
+    static OUT: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(file) = OUT.get_or_init(|| {
+        let path = std::env::var_os("LARP_SHADER_NAMES_OUT")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    }) else {
+        return;
+    };
+    let name = crate::cullfirst::program_name(bytes).unwrap_or("");
+    // `LARP_SHADER_DUMP_MATCH=TEXT` with `LARP_SHADER_DUMP_DIR=DIR`: the containers of the
+    // programs whose name has TEXT, as `DIR\hash.bin`.
+    if let (Some(text), Some(dir)) = (std::env::var_os("LARP_SHADER_DUMP_MATCH"), std::env::var_os("LARP_SHADER_DUMP_DIR"))
+        && name.contains(text.to_string_lossy().as_ref())
+    {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{hash}.bin")), bytes);
+    }
+    use std::io::Write;
+    let _ = writeln!(file.lock().unwrap_or_else(|e| e.into_inner()), "{hash}\t{name}\t{stage}");
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
@@ -111,6 +135,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
+            names_out(stage, &hash, bytes);
             Arc::new(Shader {
                 stage,
                 composite: crate::postfx::is_composite(stage, &hash),

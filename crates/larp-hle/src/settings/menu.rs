@@ -88,6 +88,8 @@ pub(super) struct Menu {
     search_from: usize,
     /// The typing keys held at the last poll (the search's).
     typed: Vec<bool>,
+    /// (swizz) A new profile's name being typed (Save profile's + New).
+    naming: Option<String>,
     /// The favourites' keys, read from favorites.txt when first wanted.
     favourites: Option<Vec<String>>,
     /// The mouse: where it was (0..1 of the output) and what its held
@@ -140,8 +142,8 @@ fn page_name(page: usize) -> &'static str {
 const SHARE_ROWS: [(&str, &str); 6] = [
     ("Export settings", "Writes this menu's options and your bindings.ini keys to larp-settings-export.ini beside settings.ini, to share. Nothing machine-specific: no resolution, no RTX 40 options."),
     ("Import settings", "Reads larp-settings-export.ini beside settings.ini (from a friend, or the launcher's Export): each option as this menu sets it; the keys from the next start (bindings.ini kept as bindings.ini.before-import)."),
-    ("Save profile", "Saves this menu's settings as a profile (Left / Right picks 1, 2 or 3) in the profiles folder beside settings.ini, to load later. Your keys are not in it."),
-    ("Load profile", "Loads a saved profile, or a console preset (Left / Right picks 1, 2, 3, Series X / PS5, PS5 Pro, Series S or Swizz; the console presets are the consoles' graphics settings as datamined from the game, Swizz is Larp Swizz's own settings, all but your resolution and card-specific options). Each option as this menu sets it; those that take effect at the next start say so."),
+    ("Save profile", "Saves this menu's settings as a profile in the profiles folder beside settings.ini, to load later: + New asks for a name (type it, Enter saves, Esc cancels); a saved profile picked is saved over. Click to pick, click again (or press Enter) to run. With many profiles, < and > step through them. Your keys are not in it."),
+    ("Load profile", "Loads one of your saved profiles (by name) or a preset: Series X / PS5, PS5 Pro and Series S are the consoles' graphics settings as datamined from the game, Swizz is Larp Swizz's own settings (all but your resolution and card-specific options). Click one to pick it, then click it again (or press Enter) to load. Those that take effect at the next start say so."),
     ("Restart game", "Closes the game and starts it again by itself, as it was launched: for the settings that take effect at the next start. Shaders come from the cache, so it is about as quick as a normal start. Progress since the game last saved is lost, as with quitting. Press twice: once to arm, again within four seconds."),
     ("Quit game", "Closes the game and its window. This menu's settings are already saved; the game's own progress only as far as the game last saved it. Press twice: once to arm, again within four seconds to quit."),
 ];
@@ -149,11 +151,18 @@ const SHARE_ROWS: [(&str, &str); 6] = [
 static QUIT_ARMED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 /// When Restart game was pressed once.
 static RESTART_ARMED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-/// The profile Save and Load profile use: 1 to 3 the player's, 4 on the console presets
-/// ([`PRESETS`], Load only).
-static PROFILE_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-/// The player's profile slots.
-const SLOTS: usize = 3;
+/// (swizz) What Save profile saves to: a place in [`save_choices`] (0: a new profile).
+static SAVE_PICK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (swizz) What Load profile loads: a place in [`load_choices`].
+static LOAD_PICK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (swizz) A row of bubbles shows them all up to this many; past it, `<`, the one picked, `>`.
+const CHIPS_MAX: usize = 6;
+/// (swizz) The longest profile name.
+const NAME_MAX: usize = 32;
+/// (swizz) A restart started: no second one, however often Restart is pressed.
+static RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (swizz) The System page's rows as favourites and search results: their keys.
+const SYS_KEYS: [&str; 6] = ["system_export", "system_import", "system_save_profile", "system_load_profile", "system_restart", "system_quit"];
 
 /// (swizz) The consoles' settings, from dataminer Tex2's table of the game's per-console values
 /// (reported by Notebookcheck and MP1st, 2026-11-25): PS5 and Xbox Series X identical, the
@@ -259,7 +268,7 @@ const PRESETS: [(&str, &[(&str, &str)]); 4] = [
             ("ped_prop_max_texture_quality", "ultra"),
             ("pom_quality", "ultra"),
             ("rt_directional_shadows", "medium"),
-            ("rt_local_shadows", "off"),
+            ("rt_local_shadows", "default"), // "off" is not one of its values; the game took its own
             ("rt_lod_light_shadows", "off"),
             ("rt_dynamic_shadows", "off"),
             ("shadow_alpha_shadow_quality", "high"),
@@ -286,13 +295,86 @@ const PRESETS: [(&str, &[(&str, &str)]); 4] = [
 ];
 /// The name of the preset that is the author's whole settings.
 const SWIZZ_PRESET: &str = "Swizz";
+/// (swizz) The Swizz pages' choices [`SWIZZ_PRESET`] also sets (an index into each item's
+/// choices): Rain Beads upright.
+const SWIZZ_PAGE_VALUES: &[(&str, usize)] = &[("rain_beads", 1)];
 /// What loading [`SWIZZ_PRESET`] leaves as it is: the screen's and the card's own (the export's
 /// exclusions) and the HDR screen's brightness.
 const SWIZZ_KEEPS: &[&str] = &["resolution", "dlss_mfg_unlock", "mfg_unlocker", "hdr_peak", "hdr_paper_white"];
 
-/// The name Load profile shows for `slot`.
-fn slot_name(slot: usize) -> String {
-    if slot <= SLOTS { slot.to_string() } else { PRESETS[slot - SLOTS - 1].0.to_owned() }
+/// (swizz) A profile, or a preset ([`PRESETS`], by its place).
+#[derive(Clone, PartialEq)]
+enum Choice {
+    New,
+    Profile(String),
+    Preset(usize),
+}
+
+impl Choice {
+    fn text(&self) -> String {
+        match self {
+            Choice::New => "+ New".to_owned(),
+            Choice::Profile(name) => name.clone(),
+            Choice::Preset(n) => PRESETS[*n].0.to_owned(),
+        }
+    }
+}
+
+/// (swizz) The folder of the saved profiles, beside settings.ini.
+fn profiles_dir(s: &State) -> std::path::PathBuf {
+    s.path.parent().unwrap_or(std::path::Path::new(".")).join("profiles")
+}
+
+/// (swizz) The saved profiles' names (their files' names without `.ini`), A to Z.
+fn profile_names(s: &State) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(profiles_dir(s))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            (path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")))
+                .then(|| path.file_stem().map(|n| n.to_string_lossy().into_owned()))
+                .flatten()
+        })
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// (swizz) What Save profile offers: a new profile, then the saved ones (saved over).
+fn save_choices(s: &State) -> Vec<Choice> {
+    std::iter::once(Choice::New).chain(profile_names(s).into_iter().map(Choice::Profile)).collect()
+}
+
+/// (swizz) What Load profile offers: the saved profiles, then the presets.
+fn load_choices(s: &State) -> Vec<Choice> {
+    profile_names(s).into_iter().map(Choice::Profile).chain((0..PRESETS.len()).map(Choice::Preset)).collect()
+}
+
+/// (swizz) The choice picked in `list` by `cell`.
+fn picked(list: &[Choice], cell: &std::sync::atomic::AtomicUsize) -> (usize, Choice) {
+    let at = cell.load(std::sync::atomic::Ordering::Relaxed).min(list.len().saturating_sub(1));
+    (at, list.get(at).cloned().unwrap_or(Choice::New))
+}
+
+/// (swizz) A row's bubbles for `list` with `at` picked: all of them up to [`CHIPS_MAX`], else
+/// `<`, the one picked and `>`. With what each bubble does: pick a place, or step by -1 / +1.
+fn chips_for(list: &[Choice], at: usize) -> (Vec<String>, usize, Vec<Result<usize, isize>>) {
+    if list.len() <= CHIPS_MAX {
+        return (list.iter().map(Choice::text).collect(), at, (0..list.len()).map(Ok).collect());
+    }
+    (
+        vec!["<".to_owned(), format!("{} ({}/{})", list[at].text(), at + 1, list.len()), ">".to_owned()],
+        1,
+        vec![Err(-1), Ok(at), Err(1)],
+    )
+}
+
+/// (swizz) A name typed for a file: letters, digits, spaces, `-` and `_`, trimmed.
+fn clean_name(name: &str) -> String {
+    let kept: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_')).take(NAME_MAX).collect();
+    kept.trim().to_owned()
 }
 
 /// Loads console preset `p` ([`PRESETS`]).
@@ -322,6 +404,15 @@ fn load_preset(s: &mut State, p: usize) -> String {
         if s.opts[o].wanted != to {
             change(s, o, to);
             set += 1;
+        }
+    }
+    if name == SWIZZ_PRESET {
+        // and the Swizz pages' own choices it sets
+        for &(key, at) in SWIZZ_PAGE_VALUES {
+            if swizz::get(key) != at {
+                swizz::set(key, at);
+                set += 1;
+            }
         }
     }
     let fixed = if fixed > 0 { format!(" {fixed} fixed by an environment variable were left.") } else { String::new() };
@@ -369,6 +460,9 @@ fn restart() -> String {
         return "Press Restart game again within four seconds to restart the game.".to_owned();
     }
     *armed = None;
+    if RESTARTING.load(std::sync::atomic::Ordering::Relaxed) {
+        return "Already restarting: the game closes and starts again by itself.".to_owned();
+    }
     let Some((exe, args, dir, env)) = LAUNCH.get() else {
         return "Not restarted: how the game was launched is not known. Quit and start it again.".to_owned();
     };
@@ -384,26 +478,28 @@ fn restart() -> String {
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     match command(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| command(0)) {
         Ok(child) => {
+            RESTARTING.store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::info!(pid = child.id(), "settings menu: Restart game: the game started again; this one closes");
-            *QUIT_ARMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             drop(armed);
-            quit();
+            end_now();
             "Restarting the game...".to_owned()
         }
         Err(e) => format!("Not restarted ({e}). Quit and start it again."),
     }
 }
 
-/// The file of profile `slot` (1 to 3) beside settings.ini.
-fn profile_path(s: &State, slot: usize) -> std::path::PathBuf {
-    s.path.parent().unwrap_or(std::path::Path::new(".")).join("profiles").join(format!("profile-{slot}.ini"))
+/// The file of profile `name` beside settings.ini.
+fn profile_path(s: &State, name: &str) -> std::path::PathBuf {
+    profiles_dir(s).join(format!("{name}.ini"))
 }
 
-/// Save profile: this menu's options into the profile's file.
-fn save_profile(s: &State) -> String {
-    // A console preset picked on Load: Save shows and writes the last of the player's slots.
-    let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed).min(SLOTS);
-    let path = profile_path(s, slot);
+/// Save profile: this menu's options into profile `name`'s file.
+fn save_profile(s: &State, name: &str) -> String {
+    let slot = clean_name(name);
+    if slot.is_empty() {
+        return "Not saved: the name has no letters or digits.".to_owned();
+    }
+    let path = profile_path(s, &slot);
     let settings: Vec<(&str, String)> = s
         .opts
         .iter()
@@ -419,13 +515,14 @@ fn save_profile(s: &State) -> String {
     }
 }
 
-/// Load profile: the profile's file into the options, as the menu sets them.
+/// Load profile: the profile's file (or the preset) picked into the options, as the menu sets them.
 fn load_profile(s: &mut State) -> String {
-    let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed);
-    if slot > SLOTS {
-        return load_preset(s, slot - SLOTS - 1);
-    }
-    let path = profile_path(s, slot);
+    let slot = match picked(&load_choices(s), &LOAD_PICK).1 {
+        Choice::Preset(n) => return load_preset(s, n),
+        Choice::Profile(name) => name,
+        Choice::New => return "No profile saved yet.".to_owned(),
+    };
+    let path = profile_path(s, &slot);
     if !path.exists() {
         return format!("Profile {slot} is empty: save one first.");
     }
@@ -457,6 +554,8 @@ fn load_profile(s: &mut State) -> String {
 enum Entry {
     Opt(usize),
     Swz(&'static swizz::Item),
+    /// (swizz) A row of the System page, by its place in [`SHARE_ROWS`].
+    Sys(usize),
 }
 
 /// Whether `page` is a page of [`Entry`] rows.
@@ -493,12 +592,14 @@ fn search(s: &State) -> Vec<Entry> {
     let all = (0..s.opts.len())
         .filter(|&o| !s.opts[o].def.at_launch())
         .map(Entry::Opt)
-        .chain(SWIZZ_PAGES.iter().flat_map(|p| p.items.iter()).map(Entry::Swz));
+        .chain(SWIZZ_PAGES.iter().flat_map(|p| p.items.iter()).map(Entry::Swz))
+        .chain((0..SHARE_ROWS.len()).map(Entry::Sys));
     let (mut named, mut described) = (Vec::new(), Vec::new());
     for e in all {
         let (label, key, about) = match e {
             Entry::Opt(o) => (s.opts[o].def.label, s.opts[o].def.key, s.opts[o].def.about),
             Entry::Swz(i) => (i.label, i.key, i.about),
+            Entry::Sys(i) => (SHARE_ROWS[i].0, SYS_KEYS[i], SHARE_ROWS[i].1),
         };
         if query.is_empty() || label.to_lowercase().contains(&query) || key.replace('_', " ").contains(&query) {
             named.push(e);
@@ -579,6 +680,9 @@ fn find(s: &State, key: &str) -> Option<Entry> {
     if let Some(o) = s.opts.iter().position(|o| o.def.key == key && !o.def.at_launch()) {
         return Some(Entry::Opt(o));
     }
+    if let Some(i) = SYS_KEYS.iter().position(|k| *k == key) {
+        return Some(Entry::Sys(i));
+    }
     SWIZZ_PAGES.iter().flat_map(|p| p.items.iter()).find(|i| i.key == key).map(Entry::Swz)
 }
 
@@ -586,6 +690,7 @@ fn key_of(s: &State, e: Entry) -> &'static str {
     match e {
         Entry::Opt(o) => s.opts[o].def.key,
         Entry::Swz(i) => i.key,
+        Entry::Sys(i) => SYS_KEYS[i],
     }
 }
 
@@ -624,6 +729,7 @@ fn toggle_favourite(s: &mut State, e: Entry) {
     let label = match e {
         Entry::Opt(o) => s.opts[o].def.label,
         Entry::Swz(i) => i.label,
+        Entry::Sys(i) => SHARE_ROWS[i].0,
     };
     s.menu.note = Some(match saved {
         Ok(()) => format!("{label}: {} Favorites.", if added { "added to" } else { "taken out of" }),
@@ -756,6 +862,14 @@ pub fn input(held: u32, anything: bool) -> bool {
         redraw = true;
     }
     redraw |= mouse_poll(s);
+    if s.menu.naming.is_some() {
+        // Typing a profile's name: every key is the name's, Enter and Esc end it.
+        let ends = pressed & (CONFIRM | BACK);
+        if type_name(s, ends) || ends != 0 {
+            show(s);
+        }
+        return true;
+    }
     if s.menu.page == SEARCH {
         redraw |= type_search(s);
     } else if slash_pressed(&mut s.menu.typed) {
@@ -945,6 +1059,14 @@ fn press(s: &mut State, nx: f32, ny: f32) -> bool {
             s.menu.cursor[page] = row_at(s, r);
             act_on(s, CONFIRM);
         }
+        Hit::Star(r) if page == SHARE => {
+            s.menu.cursor[page] = r.min(SHARE_ROWS.len() - 1);
+            toggle_favourite(s, Entry::Sys(r.min(SHARE_ROWS.len() - 1)));
+        }
+        Hit::Chip(r, i) if page == SHARE => {
+            s.menu.cursor[page] = r.min(SHARE_ROWS.len() - 1);
+            share_choose(s, r.min(SHARE_ROWS.len() - 1), i);
+        }
         Hit::Star(r) => {
             if of_entries(page) && let Some(&e) = entries(s, page).get(row_at(s, r)) {
                 s.menu.cursor[page] = row_at(s, r);
@@ -992,6 +1114,7 @@ fn close(s: &mut State) {
     s.menu.note = None;
     s.menu.capture = None;
     s.menu.drag = None;
+    s.menu.naming = None;
     s.menu.swallow = true;
     overlay::hide();
 }
@@ -1105,6 +1228,7 @@ fn step(s: &mut State, e: Entry, act: u32) {
                 }
             }
         }
+        Entry::Sys(row) => share_act(s, row, act),
     }
 }
 
@@ -1127,6 +1251,7 @@ fn choose(s: &mut State, e: Entry, i: usize) {
                 swizz::set(item.key, i);
             }
         }
+        Entry::Sys(row) => share_choose(s, row, i),
     }
 }
 
@@ -1152,44 +1277,153 @@ fn set_value(s: &mut State, o: usize, to: Pick) {
     }
 }
 
-/// The Share page's actions: Up/Down between Export and Import, A runs one.
+/// The Share page's actions: Up/Down between its rows, Left/Right the profile picked, A runs
+/// one, X stars it.
 fn act_on_share(s: &mut State, act: u32) {
     let at = s.menu.cursor[SHARE].min(SHARE_ROWS.len() - 1);
     s.menu.note = None;
     if act & (UP | DOWN) != 0 {
         let n = SHARE_ROWS.len();
         s.menu.cursor[SHARE] = if act & UP != 0 { (at + n - 1) % n } else { (at + 1) % n };
-    } else if act & (LEFT | RIGHT) != 0 && (at == 2 || at == 3) {
-        // Save: the player's slots; Load: those and the console presets.
-        let n = if at == 2 { SLOTS } else { SLOTS + PRESETS.len() };
-        let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed).clamp(1, n);
-        let next = if act & LEFT != 0 { (slot + n - 2) % n + 1 } else { slot % n + 1 };
-        PROFILE_SLOT.store(next, std::sync::atomic::Ordering::Relaxed);
     } else if act & PREV_PAGE != 0 {
         turn_page(s, -1);
     } else if act & NEXT_PAGE != 0 {
         turn_page(s, 1);
-    } else if act & CONFIRM != 0 {
-        let note = match at {
-            0 => export(s),
-            1 => import(s),
-            2 => save_profile(s),
-            3 => load_profile(s),
-            4 => restart(),
-            _ => quit(),
-        };
-        println!("settings       share: {note}");
-        s.menu.note = Some(note);
+    } else if act & FAVOURITE != 0 {
+        toggle_favourite(s, Entry::Sys(at));
     } else if act & BACK != 0 {
         close(s);
+    } else {
+        share_act(s, at, act);
     }
 }
 
-/// Quit game: armed by the first press, the game's window closed by a
-/// second within four seconds (and the process ended if it is still there
-/// eight seconds later).
+/// (swizz) Left, Right or A on System row `row` (on its page, in Favorites or a search).
+fn share_act(s: &mut State, row: usize, act: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if act & (LEFT | RIGHT) != 0 && (row == 2 || row == 3) {
+        let (cell, n) = if row == 2 { (&SAVE_PICK, save_choices(s).len()) } else { (&LOAD_PICK, load_choices(s).len()) };
+        let cur = cell.load(Relaxed).min(n - 1);
+        cell.store(if act & LEFT != 0 { (cur + n - 1) % n } else { (cur + 1) % n }, Relaxed);
+        return;
+    }
+    if act & CONFIRM == 0 {
+        return;
+    }
+    let note = match row {
+        0 => export(s),
+        1 => import(s),
+        2 => match picked(&save_choices(s), &SAVE_PICK).1 {
+            Choice::Profile(name) => save_profile(s, &name),
+            _ => {
+                s.menu.naming = Some(String::new());
+                s.menu.typed = typing_keys();
+                "Type a name for the new profile, then Enter to save it (Esc: not saved).".to_owned()
+            }
+        },
+        3 => load_profile(s),
+        4 => restart(),
+        _ => quit(),
+    };
+    println!("settings       share: {note}");
+    s.menu.note = Some(note);
+}
+
+/// (swizz) Bubble `i` of System row `row` clicked: a profile picked, or `<` / `>` stepping
+/// through them; one clicked again (it was picked already) saved or loaded.
+fn share_choose(s: &mut State, row: usize, i: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if row != 2 && row != 3 {
+        return share_act(s, row, CONFIRM);
+    }
+    let (list, cell) = if row == 2 { (save_choices(s), &SAVE_PICK) } else { (load_choices(s), &LOAD_PICK) };
+    let (at, _) = picked(&list, cell);
+    let (_, _, does) = chips_for(&list, at);
+    match does.get(i) {
+        Some(Err(by)) => {
+            let n = list.len() as isize;
+            cell.store(((at as isize + by) % n + n) as usize % list.len(), Relaxed);
+        }
+        Some(Ok(to)) if *to == at => share_act(s, row, CONFIRM),
+        Some(Ok(to)) => {
+            cell.store(*to, Relaxed);
+            let verb = if row == 3 { "load it" } else if *to == 0 { "name a new profile" } else { "save over it" };
+            s.menu.note = Some(format!("{} picked: click it again, or press Enter, to {verb}.", list[*to].text()));
+        }
+        None => {}
+    }
+}
+
+/// (swizz) System row `row` as drawn (its star is the caller's).
+fn share_item(s: &State, row: usize) -> SheetItem {
+    let (label, _) = SHARE_ROWS[row];
+    let control = match row {
+        2 | 3 => {
+            let (list, cell) = if row == 2 { (save_choices(s), &SAVE_PICK) } else { (load_choices(s), &LOAD_PICK) };
+            let (at, _) = picked(&list, cell);
+            let (choices, at, _) = chips_for(&list, at);
+            Control::Chips { choices, at: Some(at) }
+        }
+        _ => Control::Run(label.split(' ').next().unwrap_or(label).to_owned()),
+    };
+    SheetItem { label: name(label), status: Status::Plain, control, favourite: None }
+}
+
+/// (swizz) The name being typed for a new profile: keys newly pressed typed into it (Shift for
+/// capitals); Enter saves it, Esc gives it up. True if anything changed.
+fn type_name(s: &mut State, act: u32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if act & BACK != 0 {
+        s.menu.naming = None;
+        s.menu.note = Some("Not saved.".to_owned());
+        return true;
+    }
+    if act & CONFIRM != 0 {
+        let name = s.menu.naming.take().unwrap_or_default();
+        let note = save_profile(s, &name);
+        // The new profile picked, for Load as well.
+        let clean = clean_name(&name);
+        if let Some(i) = save_choices(s).iter().position(|c| *c == Choice::Profile(clean.clone())) {
+            SAVE_PICK.store(i, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(i) = load_choices(s).iter().position(|c| *c == Choice::Profile(clean.clone())) {
+            LOAD_PICK.store(i, std::sync::atomic::Ordering::Relaxed);
+        }
+        println!("settings       share: {note}");
+        s.menu.note = Some(note);
+        return true;
+    }
+    let now = typing_keys();
+    let mut was = std::mem::replace(&mut s.menu.typed, now.clone());
+    was.resize(256, false);
+    // SAFETY: a plain Win32 query.
+    let shift = unsafe { GetAsyncKeyState(0x10) } < 0;
+    let Some(name) = s.menu.naming.as_mut() else { return false };
+    let mut changed = false;
+    for vk in 0..256usize {
+        if !now[vk] || was[vk] {
+            continue;
+        }
+        match vk {
+            0x08 => {
+                name.pop();
+            }
+            0x2E => name.clear(),
+            0x20 => name.push(' '),
+            0xBD | 0x6D => name.push(if shift { '_' } else { '-' }),
+            v if (0x30..=0x39).contains(&v) => name.push(v as u8 as char),
+            v if (0x41..=0x5A).contains(&v) => name.push(if shift { v as u8 as char } else { (v as u8 as char).to_ascii_lowercase() }),
+            _ => continue,
+        }
+        changed = true;
+    }
+    name.truncate(NAME_MAX);
+    changed
+}
+
+/// Quit game: armed by the first press; the second within four seconds ends the game at once
+/// ([`end_now`]).
 fn quit() -> String {
-    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     let mut armed = QUIT_ARMED.lock().unwrap_or_else(|e| e.into_inner());
     if !armed.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
         *armed = Some(Instant::now());
@@ -1197,20 +1431,26 @@ fn quit() -> String {
     }
     *armed = None;
     tracing::info!("settings menu: Quit game");
-    // SAFETY: a message posted to a window of this process.
+    end_now();
+    "Closing the game...".to_owned()
+}
+
+/// (swizz) Ends the game now, as it ends itself (`crate::modules::lifecycle`): its window hidden
+/// at once, then the run's summary, the pad released and the compiled pipelines kept for the
+/// next run, and the process ended. Before, Quit closed the title's window and ended the
+/// process eight seconds later: the window came back first and the game closed after a while.
+fn end_now() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    // SAFETY: a window of this process, hidden.
     unsafe {
         let hwnd = wm::GetForegroundWindow();
         let mut pid = 0;
         wm::GetWindowThreadProcessId(hwnd, &mut pid);
         if !hwnd.is_null() && pid == std::process::id() {
-            wm::PostMessageW(hwnd, wm::WM_CLOSE, 0, 0);
+            wm::ShowWindow(hwnd, wm::SW_HIDE);
         }
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(8));
-        std::process::exit(0);
-    });
-    "Closing the game...".to_owned()
+    std::thread::spawn(|| crate::modules::lifecycle::end_now());
 }
 
 /// The options and the bindings to the share file beside settings.ini.
@@ -1386,9 +1626,11 @@ fn item_of(s: &mut State, e: Entry) -> SheetItem {
                 Kind::Toggle => (Control::Switch(value == 1), Status::Live),
                 Kind::List(c) => (Control::Chips { choices: c.iter().map(|t| (*t).to_owned()).collect(), at: Some(value) }, Status::Live),
             };
-            let status = if item.key.starts_with("no_") && status == Status::Live { Status::Restart } else { status };
+            let next_start = item.key.starts_with("no_") || item.key == "rain_beads";
+            let status = if next_start && status == Status::Live { Status::Restart } else { status };
             SheetItem { label: name(item.label), status, control, favourite }
         }
+        Entry::Sys(row) => SheetItem { favourite, ..share_item(s, row) },
     }
 }
 
@@ -1423,7 +1665,7 @@ fn present(
         title: page_name(s.menu.page).to_owned(),
         info: info.to_owned(),
         info_right: if total > 0 { format!("{at} / {total}") } else { String::new() },
-        search: s.menu.query.clone(),
+        search: s.menu.naming.as_ref().map(|n| format!("Name: {n}")).or_else(|| s.menu.query.clone()),
         tabs: pages.iter().map(|&p| page_name(p).to_owned()).collect(),
         tab: if s.menu.page == SEARCH { usize::MAX } else { tab },
         items,
@@ -1438,28 +1680,18 @@ fn present(
 }
 
 /// The Share page's panel.
-fn show_share(s: &State) {
+fn show_share(s: &mut State) {
     let at = s.menu.cursor[SHARE].min(SHARE_ROWS.len() - 1);
     let file = share::path_beside(&s.path);
-    let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed);
-    let items = SHARE_ROWS
-        .iter()
-        .map(|(label, _)| SheetItem {
-            label: name(label),
-            status: Status::Plain,
-            control: Control::Run(match label.split(' ').next() {
-                Some("Export") => "Export".to_owned(),
-                Some("Import") => "Import".to_owned(),
-                Some("Save") => format!("< Save {} >", slot.min(SLOTS)),
-                Some("Load") => format!("< Load {} >", slot_name(slot)),
-                Some("Restart") => "Restart".to_owned(),
-                _ => "Quit".to_owned(),
-            }),
-            favourite: None,
+    let items = (0..SHARE_ROWS.len())
+        .map(|row| {
+            let favourite = Some(is_favourite(s, Entry::Sys(row)));
+            SheetItem { favourite, ..share_item(s, row) }
         })
         .collect();
-    let mut hint = hints("Run");
-    hint.retain(|h| h.0 != Button::X);
+    let hint = hints("Run");
+    let save_to = picked(&save_choices(s), &SAVE_PICK).1;
+    let load_from = picked(&load_choices(s), &LOAD_PICK).1;
     present(
         s,
         "Settings to share as one file (the launcher's Export and Import read it too), profiles, and restarting or quitting the game.",
@@ -1470,7 +1702,9 @@ fn show_share(s: &State) {
             SHARE_ROWS[at].0,
             match at {
                 0 | 1 => format!("{} File: {}", SHARE_ROWS[at].1, file.display()),
-                2 | 3 if slot <= SLOTS => format!("{} File: {}", SHARE_ROWS[at].1, profile_path(s, slot).display()),
+                2 if let Choice::Profile(n) = &save_to => format!("{} File: {}", SHARE_ROWS[at].1, profile_path(s, n).display()),
+                3 if let Choice::Profile(n) = &load_from => format!("{} File: {}", SHARE_ROWS[at].1, profile_path(s, n).display()),
+                2 | 3 => format!("{} Folder: {}", SHARE_ROWS[at].1, profiles_dir(s).display()),
                 _ => SHARE_ROWS[at].1.to_owned(),
             },
         ),
@@ -1514,6 +1748,7 @@ fn show(s: &mut State) {
     let help = match selected {
         Some(Entry::Opt(o)) => (s.opts[o].def.label, s.opts[o].def.about.to_owned()),
         Some(Entry::Swz(i)) => (i.label, i.about.to_owned()),
+        Some(Entry::Sys(i)) => (SHARE_ROWS[i].0, SHARE_ROWS[i].1.to_owned()),
         None => ("", "Nothing here yet: a row's star on any page adds it.".to_owned()),
     };
     let mut note = match selected {
@@ -1534,12 +1769,16 @@ fn show(s: &mut State) {
                 "The game's natives are not bound this run: Larp Swizz's items change nothing (see play.log).".to_owned()
             }
         }
-        None => String::new(),
+        Some(Entry::Sys(_)) | None => String::new(),
     };
     if s.manager.is_none() && matches!(selected, Some(Entry::Opt(o)) if s.opts[o].def.target.in_block()) {
         note = "No hooks for this build: the title's settings are not changed.".to_owned();
     }
-    let change = if matches!(selected, Some(Entry::Swz(i)) if matches!(i.kind, Kind::Action)) { "Run" } else { "Change" };
+    let change = if matches!(selected, Some(Entry::Swz(i)) if matches!(i.kind, Kind::Action)) || matches!(selected, Some(Entry::Sys(_))) {
+        "Run"
+    } else {
+        "Change"
+    };
     let mut hint = hints(change);
     if page == SEARCH {
         hint = vec![
@@ -1556,7 +1795,20 @@ fn show(s: &mut State) {
 
 #[cfg(test)]
 mod preset_tests {
-    use super::PRESETS;
+    use super::{Kind, PRESETS, SWIZZ_PAGES, SWIZZ_PAGE_VALUES};
+
+    /// The Swizz preset's page choices are items with that many choices.
+    #[test]
+    fn swizz_page_values_name_real_choices() {
+        for &(key, at) in SWIZZ_PAGE_VALUES {
+            let item = SWIZZ_PAGES.iter().flat_map(|p| p.items.iter()).find(|i| i.key == key).expect(key);
+            match &item.kind {
+                Kind::List(c) => assert!(at < c.len(), "{key}"),
+                Kind::Toggle => assert!(at < 2, "{key}"),
+                _ => panic!("{key} is not a choice"),
+            }
+        }
+    }
 
     /// Every preset's keys are the menu's options and every value is one the option takes.
     #[test]

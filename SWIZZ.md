@@ -18,6 +18,15 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **1.6.1: rain beads, System page fixes** (2026-12-18): Rain Beads (`rain_beads`: game / upright / off,
+  `LARP_RAIN_BEADS`, `crates/larp-shader/src/emit/rainbeads.rs`). The white dots are the fourth channel
+  of the wet-weathering pass's normal-target write (`1 - b`, b the droplet amount), read as a flag by the
+  lighting; off makes it 1, upright makes it `1 - b * clamp(4 z - 2)` for the normal's up part z, found
+  by shape in the 64 `PS_TiledWeathering*_WET*` programs. Flattening the bead normals and scaling the
+  amount were measured and changed nothing. Swizz preset sets upright (`settings/menu.rs`). F10 System:
+  named profiles (`profiles/NAME.ini`), Restart starts one game, Quit ends at once
+  (`modules/lifecycle.rs`), favourites and search on System rows. Debug: `LARP_SHADER_NAMES_OUT`,
+  `LARP_SHADER_DUMP_MATCH` + `_DIR` (`crates/larp-gpu/src/pipeline.rs`), `crates/larp-shader/examples/dis.rs`.
 - **1.6: smoother frame generation, supersampling, DLSS model, HDR settings, System page** (2026-12-18):
   Reflex frame limiter as a setting (`crates/larp-gpu/src/reflex.rs`, `reflex_limit`); supersampling
   (`supersample`: the output size times the factor, `crates/larp-hle/src/settings.rs`); DLSS model
