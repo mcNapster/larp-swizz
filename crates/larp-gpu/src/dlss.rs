@@ -628,6 +628,31 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// (swizz) The model the settings ask for (`dlss_model`; 0: the environment's or M).
+static MODEL: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for a DLSS model (preset number: 11 K, 12 L, 13 M); `None` for the default. Taken at
+/// the next dispatch: the feature is made again with it.
+pub fn ask_model(preset: Option<u32>) {
+    MODEL.store(preset.filter(|p| (1..=15).contains(p)).unwrap_or(0), Relaxed);
+}
+
+/// The model features are made with now.
+fn model(ngx: &Ngx) -> u32 {
+    match MODEL.load(Relaxed) {
+        0 => ngx.preset,
+        p => p,
+    }
+}
+
+/// For the settings menu: the model in use.
+pub fn model_status() -> String {
+    match NGX.get() {
+        Some(ngx) => format!("DLSS model {} (a change makes the feature again at the next frame).", preset_name(model(ngx))),
+        None => "DLSS is not running.".to_owned(),
+    }
+}
+
 /// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
 fn preset() -> u32 {
     match std::env::var("LARP_DLSS_PRESET") {
@@ -838,6 +863,8 @@ struct Feature {
     /// Ray reconstruction's (else Super Resolution's), and the camera its
     /// map points at (world to view, view to clip), kept while it lives.
     rr: bool,
+    /// (swizz) The model (preset) it was made with: another asked makes it again.
+    preset: u32,
     camera: Mutex<[[[f32; 4]; 4]; 2]>,
     history: History,
 }
@@ -1299,7 +1326,7 @@ fn make_feature(
             c"DLSS.Hint.Render.Preset.UltraQuality",
         ]
     };
-    let preset = if rr { ngx.rr_preset } else { ngx.preset };
+    let preset = if rr { ngx.rr_preset } else { model(ngx) };
     for hint in hints {
         map.set_u32(hint, preset);
     }
@@ -1339,6 +1366,7 @@ fn make_feature(
         output,
         auto_exposure,
         rr,
+        preset,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
         history: History::default(),
     })
@@ -1563,6 +1591,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
                     && f.rr == rr
+                    && (rr || f.preset == model(ngx))
             });
             let asked = (wanted_render, upscale, auto_exposure, rr);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());

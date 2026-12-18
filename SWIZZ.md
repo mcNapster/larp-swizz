@@ -18,6 +18,13 @@ Without it the call is refused and logged once, and the game runs as before.
 
 ## Changes
 
+- **1.6: smoother frame generation, supersampling, DLSS model, HDR settings, System page** (2026-12-18):
+  Reflex frame limiter as a setting (`crates/larp-gpu/src/reflex.rs`, `reflex_limit`); supersampling
+  (`supersample`: the output size times the factor, `crates/larp-hle/src/settings.rs`); DLSS model
+  (`dlss_model`, `crates/larp-gpu/src/dlss.rs`); HDR peak, paper white, highlight mapping, white clip,
+  per-channel (`hdr.rs`, `planes.rs`); F10 System: Restart game, profiles, console presets and the
+  Swizz preset (`settings/menu.rs`); the heap pass's ordered index (`draw.rs`); the streaming pool
+  raised on 14 GB+ cards (`pager.rs`, `hooks.rs`); join wake, off by default (`apps/larp/src/joinwake.rs`).
 - **1.5: crash fix, picture controls, faster ray-tracing updates** (2026-12-17): `apps/larp/src/pool48.rs`
   grows the title's pool of 48-byte objects from 20,000 to 80,000 entries at title+0xcc83ec (heavy scenes
   filled it and crashed writing through null at title+0x4f3fc13; PengVIn PR 2583 found the same; 80,000 stays

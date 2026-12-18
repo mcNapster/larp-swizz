@@ -137,13 +137,319 @@ fn page_name(page: usize) -> &'static str {
     }
 }
 /// The Share page's rows.
-const SHARE_ROWS: [(&str, &str); 3] = [
+const SHARE_ROWS: [(&str, &str); 6] = [
     ("Export settings", "Writes this menu's options and your bindings.ini keys to larp-settings-export.ini beside settings.ini, to share. Nothing machine-specific: no resolution, no RTX 40 options."),
     ("Import settings", "Reads larp-settings-export.ini beside settings.ini (from a friend, or the launcher's Export): each option as this menu sets it; the keys from the next start (bindings.ini kept as bindings.ini.before-import)."),
+    ("Save profile", "Saves this menu's settings as a profile (Left / Right picks 1, 2 or 3) in the profiles folder beside settings.ini, to load later. Your keys are not in it."),
+    ("Load profile", "Loads a saved profile, or a console preset (Left / Right picks 1, 2, 3, Series X / PS5, PS5 Pro, Series S or Swizz; the console presets are the consoles' graphics settings as datamined from the game, Swizz is Larp Swizz's own settings, all but your resolution and card-specific options). Each option as this menu sets it; those that take effect at the next start say so."),
+    ("Restart game", "Closes the game and starts it again by itself, as it was launched: for the settings that take effect at the next start. Shaders come from the cache, so it is about as quick as a normal start. Progress since the game last saved is lost, as with quitting. Press twice: once to arm, again within four seconds."),
     ("Quit game", "Closes the game and its window. This menu's settings are already saved; the game's own progress only as far as the game last saved it. Press twice: once to arm, again within four seconds to quit."),
 ];
 /// When Quit game was pressed once.
 static QUIT_ARMED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// When Restart game was pressed once.
+static RESTART_ARMED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// The profile Save and Load profile use: 1 to 3 the player's, 4 on the console presets
+/// ([`PRESETS`], Load only).
+static PROFILE_SLOT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// The player's profile slots.
+const SLOTS: usize = 3;
+
+/// (swizz) The consoles' settings, from dataminer Tex2's table of the game's per-console values
+/// (reported by Notebookcheck and MP1st, 2026-11-25): PS5 and Xbox Series X identical, the
+/// PS5 Pro theirs plus ray-traced shadows and more, the Series S lower. Loading one sets every
+/// one of the game's quality fields to the game's own value (this build's console: Series X
+/// unless the launcher says otherwise), then the preset's differences. larp's own options
+/// (upscaler, frame rate, HDR, picture controls) are left as they are.
+const PRESETS: [(&str, &[(&str, &str)]); 4] = [
+    ("Series X / PS5", &[]),
+    (
+        "PS5 Pro",
+        &[
+            ("global_illumination_quality", "high"),
+            ("bvh_quality", "ultra"),
+            ("rt_directional_shadows", "high"),
+            ("rt_local_shadows", "high"),
+            ("rt_lod_light_shadows", "on"),
+            ("shadow_alpha_shadow_quality", "high"),
+            ("motion_blur_scale", "1.5"),
+        ],
+    ),
+    (
+        "Series S",
+        &[
+            ("directional_shadow_quality", "medium"),
+            ("local_shadow_quality", "low"),
+            ("texture_quality", "medium"),
+            ("tessellation", "low"),
+            ("hair_simulation_quality", "low"),
+            ("hair_gpu_memory_budget", "low"),
+            ("bvh_quality", "low"),
+            ("shadow_alpha_shadow_quality", "low"),
+            ("shadow_alpha_tinted_shadows", "off"),
+            ("shadow_grass_shadows", "low"),
+            ("tree_quality", "low"),
+            ("imposter_quality", "low"),
+            ("texture_streaming_quality", "low"),
+            ("timecycle_quality", "low"),
+            ("decoration_resolution_shift", "1"),
+            ("grass_lod", "0.8"),
+            ("manual_mip_bias", "-1.5"),
+            ("vehicle_max_texture_quality", "medium"),
+            ("vehicle_hd_count", "0"),
+            ("weapon_max_texture_quality", "low"),
+            ("volumetrics_lighting_quality", "low"),
+            ("water_simulation_quality", "medium"),
+            ("water_surface_wave_sim_quality", "medium"),
+            ("water_tessellation_quality", "low"),
+        ],
+    ),
+    // (swizz) Larp Swizz's own settings, 2026-12-17: every option of the menu (larp's own too),
+    // those not listed at default. Machine-specific ones are kept as they are ([`SWIZZ_KEEPS`]).
+    (
+        SWIZZ_PRESET,
+        &[
+            ("hdr", "off"),
+            ("frame_rate", "60"),
+            ("upscaler", "dlss"),
+            ("upscaler_mode", "quality"),
+            ("frame_generation", "3x"),
+            ("frame_generator", "skodar"),
+            ("reflex", "boost"),
+            ("texture_detail", "full"),
+            ("exposure", "+1.0"),
+            ("motion_blur", "on"),
+            ("motion_blur_limit", "4"),
+            ("motion_blur_scale", "1"),
+            ("gamma", "14"),
+            ("first_person", "off"),
+            ("warmth", "+0.25"),
+            ("contrast", "+0.05"),
+            ("vibrance", "+0.3"),
+            ("hdr_per_channel", "off"),
+            ("hdr_mapping", "on"),
+            ("desired_fps", "60"),
+            ("directional_shadow_quality", "high"),
+            ("global_illumination_quality", "high"),
+            ("lighting_quality", "ultra"),
+            ("local_shadow_quality", "high"),
+            ("mirror_quality", "high"),
+            ("particle_quality", "ultra"),
+            ("reflection_quality", "ultra"),
+            ("subsurface_scatter_quality", "ultra"),
+            ("tessellation", "ultra"),
+            ("texture_quality", "ultra"),
+            ("volumetrics_quality", "ultra"),
+            ("water_quality", "high"),
+            ("alpha_transmission", "medium"),
+            ("bvh_quality", "medium"),
+            ("damage_models_enabled", "on"),
+            ("decal_quality", "ultra"),
+            ("deepsurface_quality", "ultra"),
+            ("directional_screen_space_shadow_quality", "0"),
+            ("fur_display_quality", "ultra"),
+            ("grass_lod", "1"),
+            ("hair_gpu_memory_budget", "ultra"),
+            ("hair_simulation_quality", "ultra"),
+            ("lod_scale", "1.5"),
+            ("tex_lod_scale_global", "1"),
+            ("tex_lod_scale_mat_low", "1"),
+            ("max_tex_upgrades_per_frame", "2"),
+            ("ped_max_texture_quality", "ultra"),
+            ("ped_prop_max_texture_quality", "ultra"),
+            ("pom_quality", "ultra"),
+            ("rt_directional_shadows", "medium"),
+            ("rt_local_shadows", "off"),
+            ("rt_lod_light_shadows", "off"),
+            ("rt_dynamic_shadows", "off"),
+            ("shadow_alpha_shadow_quality", "high"),
+            ("shadow_alpha_tinted_shadows", "on"),
+            ("shadow_grass_shadows", "high"),
+            ("shadow_long_shadows", "on"),
+            ("shadow_particle_shadows", "on"),
+            ("shadow_soft_shadows", "ultra"),
+            ("vehicle_lod_bias", "1"),
+            ("vehicle_max_texture_quality", "ultra"),
+            ("volumetrics_lighting_quality", "ultra"),
+            ("volumetrics_raymarch_resolution_unclamped", "on"),
+            ("water_lighting_quality", "high"),
+            ("water_reflection_ssr", "on"),
+            ("water_simulation_quality", "high"),
+            ("water_surface_wave_sim_quality", "high"),
+            ("water_tessellation_quality", "high"),
+            ("weapon_max_texture_quality", "ultra"),
+            ("map_msaa", "on"),
+            ("timecycle_quality", "ultra"),
+            ("manual_mip_bias", "-2"),
+        ],
+    ),
+];
+/// The name of the preset that is the author's whole settings.
+const SWIZZ_PRESET: &str = "Swizz";
+/// What loading [`SWIZZ_PRESET`] leaves as it is: the screen's and the card's own (the export's
+/// exclusions) and the HDR screen's brightness.
+const SWIZZ_KEEPS: &[&str] = &["resolution", "dlss_mfg_unlock", "mfg_unlocker", "hdr_peak", "hdr_paper_white"];
+
+/// The name Load profile shows for `slot`.
+fn slot_name(slot: usize) -> String {
+    if slot <= SLOTS { slot.to_string() } else { PRESETS[slot - SLOTS - 1].0.to_owned() }
+}
+
+/// Loads console preset `p` ([`PRESETS`]).
+fn load_preset(s: &mut State, p: usize) -> String {
+    let (name, values) = PRESETS[p];
+    let (mut set, mut fixed) = (0, 0);
+    for o in 0..s.opts.len() {
+        let def = s.opts[o].def;
+        let whole = name == SWIZZ_PRESET;
+        if (!whole && !matches!(def.target, larp_game::settings::Target::Field { .. }))
+            || def.at_launch()
+            || (whole && SWIZZ_KEEPS.iter().any(|k| k.eq_ignore_ascii_case(def.key)))
+        {
+            continue;
+        }
+        if s.opts[o].env.is_some() {
+            fixed += 1;
+            continue;
+        }
+        let to = match values.iter().find(|(k, _)| k.eq_ignore_ascii_case(def.key)) {
+            Some((_, v)) => match super::parse(def, v) {
+                Some(p) => p,
+                None => continue,
+            },
+            None => None,
+        };
+        if s.opts[o].wanted != to {
+            change(s, o, to);
+            set += 1;
+        }
+    }
+    let fixed = if fixed > 0 { format!(" {fixed} fixed by an environment variable were left.") } else { String::new() };
+    if name == SWIZZ_PRESET {
+        return format!("Loaded Larp Swizz's settings: {set} options changed (your resolution, HDR screen brightness and card-specific options are kept; some take effect at the next start).{fixed}");
+    }
+    format!("Loaded the {name} preset: {set} options changed (the consoles run at 30 fps, 1440p to 4K; Series S 720p to 1080p; your frame rate and upscaler are kept).{fixed}")
+}
+/// (swizz) How this process was launched, taken first thing in `main`
+/// ([`remember_launch`]), for Restart game: its program, arguments, folder and environment.
+static LAUNCH: std::sync::OnceLock<(std::path::PathBuf, Vec<std::ffi::OsString>, std::path::PathBuf, Vec<(std::ffi::OsString, std::ffi::OsString)>)> =
+    std::sync::OnceLock::new();
+
+/// Keeps how this process was launched (call first thing in `main`, before anything sets a
+/// variable), and waits for the game it restarts to be gone (`LARP_RESTART_WAIT`, its process
+/// id, set by Restart game; up to 30 s).
+pub fn remember_launch() {
+    let wait = std::env::var("LARP_RESTART_WAIT").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    let env: Vec<_> = std::env::vars_os().filter(|(k, _)| k != "LARP_RESTART_WAIT").collect();
+    if let (Ok(exe), Ok(dir)) = (std::env::current_exe(), std::env::current_dir()) {
+        let _ = LAUNCH.set((exe, std::env::args_os().skip(1).collect(), dir, env));
+    }
+    if let Some(pid) = wait {
+        // SAFETY: `std::env::remove_var` before any other thread of ours runs.
+        unsafe { std::env::remove_var("LARP_RESTART_WAIT") };
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        // SAFETY: a process handle opened and closed here.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                WaitForSingleObject(h, 30_000);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Restart game: armed by the first press; the second within four seconds starts the game
+/// again as it was launched (waiting for this one to end) and closes this one as Quit does.
+fn restart() -> String {
+    let mut armed = RESTART_ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    if !armed.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) {
+        *armed = Some(Instant::now());
+        return "Press Restart game again within four seconds to restart the game.".to_owned();
+    }
+    *armed = None;
+    let Some((exe, args, dir, env)) = LAUNCH.get() else {
+        return "Not restarted: how the game was launched is not known. Quit and start it again.".to_owned();
+    };
+    use std::os::windows::process::CommandExt;
+    let command = |flags: u32| {
+        let mut c = std::process::Command::new(exe);
+        c.args(args).current_dir(dir).env_clear().envs(env.iter().map(|(k, v)| (k, v)));
+        c.env("LARP_RESTART_WAIT", std::process::id().to_string());
+        c.creation_flags(flags);
+        c.spawn()
+    };
+    // Out of the launcher's job if it has one (so this process ending does not end it), else in it.
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    match command(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| command(0)) {
+        Ok(child) => {
+            tracing::info!(pid = child.id(), "settings menu: Restart game: the game started again; this one closes");
+            *QUIT_ARMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            drop(armed);
+            quit();
+            "Restarting the game...".to_owned()
+        }
+        Err(e) => format!("Not restarted ({e}). Quit and start it again."),
+    }
+}
+
+/// The file of profile `slot` (1 to 3) beside settings.ini.
+fn profile_path(s: &State, slot: usize) -> std::path::PathBuf {
+    s.path.parent().unwrap_or(std::path::Path::new(".")).join("profiles").join(format!("profile-{slot}.ini"))
+}
+
+/// Save profile: this menu's options into the profile's file.
+fn save_profile(s: &State) -> String {
+    // A console preset picked on Load: Save shows and writes the last of the player's slots.
+    let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed).min(SLOTS);
+    let path = profile_path(s, slot);
+    let settings: Vec<(&str, String)> = s
+        .opts
+        .iter()
+        .filter(|o| !o.def.at_launch())
+        .map(|o| (o.def.key, o.wanted.map_or_else(|| "default".to_owned(), |i| o.def.choices[i].text.to_owned())))
+        .collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match save(&path, &share::render(&settings, None)) {
+        Ok(()) => format!("Saved profile {slot} ({} options) to {}.", settings.len(), path.display()),
+        Err(e) => format!("Profile {slot} not saved: {} ({e}).", path.display()),
+    }
+}
+
+/// Load profile: the profile's file into the options, as the menu sets them.
+fn load_profile(s: &mut State) -> String {
+    let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed);
+    if slot > SLOTS {
+        return load_preset(s, slot - SLOTS - 1);
+    }
+    let path = profile_path(s, slot);
+    if !path.exists() {
+        return format!("Profile {slot} is empty: save one first.");
+    }
+    let shared = match share::read(&path).and_then(|t| share::parse(&t)) {
+        Ok(shared) => shared,
+        Err(e) => return format!("Profile {slot} not loaded: {e}."),
+    };
+    let (mut set, mut later) = (0, 0);
+    for (key, value) in &shared.settings {
+        let found = s.opts.iter().position(|o| o.def.key.eq_ignore_ascii_case(key) && !o.def.at_launch());
+        let pick = found.filter(|&o| s.opts[o].env.is_none()).and_then(|o| super::parse(s.opts[o].def, value).map(|p| (o, p)));
+        if let Some((o, p)) = pick {
+            if s.opts[o].wanted != p {
+                if matches!(s.opts[o].when(s.live), When::Start(_)) || s.opts[o].def.label.contains("(next start)") {
+                    later += 1;
+                }
+                change(s, o, p);
+                set += 1;
+            }
+        }
+    }
+    let restart = if later > 0 { format!(" {later} of them take effect at the next start (Restart game).") } else { String::new() };
+    format!("Loaded profile {slot}: {set} options changed.{restart}")
+}
 
 /// A row of a page of settings: one of the file's options (by index into
 /// the state's) or a Larp Swizz item.
@@ -853,6 +1159,12 @@ fn act_on_share(s: &mut State, act: u32) {
     if act & (UP | DOWN) != 0 {
         let n = SHARE_ROWS.len();
         s.menu.cursor[SHARE] = if act & UP != 0 { (at + n - 1) % n } else { (at + 1) % n };
+    } else if act & (LEFT | RIGHT) != 0 && (at == 2 || at == 3) {
+        // Save: the player's slots; Load: those and the console presets.
+        let n = if at == 2 { SLOTS } else { SLOTS + PRESETS.len() };
+        let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed).clamp(1, n);
+        let next = if act & LEFT != 0 { (slot + n - 2) % n + 1 } else { slot % n + 1 };
+        PROFILE_SLOT.store(next, std::sync::atomic::Ordering::Relaxed);
     } else if act & PREV_PAGE != 0 {
         turn_page(s, -1);
     } else if act & NEXT_PAGE != 0 {
@@ -861,6 +1173,9 @@ fn act_on_share(s: &mut State, act: u32) {
         let note = match at {
             0 => export(s),
             1 => import(s),
+            2 => save_profile(s),
+            3 => load_profile(s),
+            4 => restart(),
             _ => quit(),
         };
         println!("settings       share: {note}");
@@ -1126,19 +1441,20 @@ fn present(
 fn show_share(s: &State) {
     let at = s.menu.cursor[SHARE].min(SHARE_ROWS.len() - 1);
     let file = share::path_beside(&s.path);
+    let slot = PROFILE_SLOT.load(std::sync::atomic::Ordering::Relaxed);
     let items = SHARE_ROWS
         .iter()
         .map(|(label, _)| SheetItem {
             label: name(label),
             status: Status::Plain,
-            control: Control::Run(
-                match label.split(' ').next() {
-                    Some("Export") => "Export",
-                    Some("Import") => "Import",
-                    _ => "Quit",
-                }
-                .to_owned(),
-            ),
+            control: Control::Run(match label.split(' ').next() {
+                Some("Export") => "Export".to_owned(),
+                Some("Import") => "Import".to_owned(),
+                Some("Save") => format!("< Save {} >", slot.min(SLOTS)),
+                Some("Load") => format!("< Load {} >", slot_name(slot)),
+                Some("Restart") => "Restart".to_owned(),
+                _ => "Quit".to_owned(),
+            }),
             favourite: None,
         })
         .collect();
@@ -1146,11 +1462,18 @@ fn show_share(s: &State) {
     hint.retain(|h| h.0 != Button::X);
     present(
         s,
-        "Settings to share as one file (the launcher's Export and Import read it too), and quitting the game.",
+        "Settings to share as one file (the launcher's Export and Import read it too), profiles, and restarting or quitting the game.",
         items,
         Some(at),
         (0, SHARE_ROWS.len()),
-        (SHARE_ROWS[at].0, if at < 2 { format!("{} File: {}", SHARE_ROWS[at].1, file.display()) } else { SHARE_ROWS[at].1.to_owned() }),
+        (
+            SHARE_ROWS[at].0,
+            match at {
+                0 | 1 => format!("{} File: {}", SHARE_ROWS[at].1, file.display()),
+                2 | 3 if slot <= SLOTS => format!("{} File: {}", SHARE_ROWS[at].1, profile_path(s, slot).display()),
+                _ => SHARE_ROWS[at].1.to_owned(),
+            },
+        ),
         s.menu.note.clone().unwrap_or_default(),
         hint,
     );
@@ -1229,4 +1552,23 @@ fn show(s: &mut State) {
         }
     }
     present(s, about, items, (n > 0).then(|| at - top), (top, n), help, s.menu.note.clone().unwrap_or(note), hint);
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::PRESETS;
+
+    /// Every preset's keys are the menu's options and every value is one the option takes.
+    #[test]
+    fn every_preset_value_is_an_options_value() {
+        for (name, values) in PRESETS {
+            for (key, value) in values {
+                let def = larp_game::settings::SETTINGS
+                    .iter()
+                    .find(|d| d.key.eq_ignore_ascii_case(key))
+                    .unwrap_or_else(|| panic!("{name}: {key} is no option"));
+                assert!(super::super::parse(def, value).is_some(), "{name}: {key} = {value} is not a value of it");
+            }
+        }
+    }
 }

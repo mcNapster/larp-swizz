@@ -45,6 +45,10 @@ cbuffer Place : register(b0) {
     // `warp` is the frame's; `tangents` half the field of view's.
     row_major float3x3 warp;
     float2 tangents;
+    // (swizz) HDR highlight mapping, flags & 8: the level the game tone-mapped to and the
+    // screen's peak, in nits; flags & 16 rolls each channel on its own.
+    float map_from;
+    float map_to;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -143,6 +147,34 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+// (swizz) BT.2390's EETF in PQ: below the knee (about three quarters of the peak in PQ) as it
+// was, above it a Hermite spline from there to the peak, for values up to the source maximum.
+float eetf(float e, float src_pq, float dst_pq) {
+    float x = saturate(e / src_pq);
+    float maxl = dst_pq / src_pq;
+    float ks = 1.5 * maxl - 0.5;
+    if (x > ks) {
+        float t = (x - ks) / (1.0 - ks);
+        float t2 = t * t, t3 = t2 * t;
+        x = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks) + (-2.0 * t3 + 3.0 * t2) * maxl;
+    }
+    return x * src_pq;
+}
+float3 map_highlights(float3 pq) {
+    float src_pq = linear_to_pq(map_from.xxx).x;
+    float dst_pq = linear_to_pq(map_to.xxx).x;
+    if ((flags & 16u) != 0u) {
+        return float3(eetf(pq.r, src_pq, dst_pq), eetf(pq.g, src_pq, dst_pq), eetf(pq.b, src_pq, dst_pq));
+    }
+    // By brightness: the BT.2020 luminance through the curve, the colour scaled with it, and no
+    // channel past the peak.
+    float3 lin = pq_to_linear(pq);
+    float y = dot(lin, float3(0.2627, 0.6780, 0.0593));
+    if (y <= 1e-4) return pq;
+    float y_pq = linear_to_pq(y.xxx).x;
+    float y_out = pq_to_linear(eetf(y_pq, src_pq, dst_pq).xxx).x;
+    return linear_to_pq(min(lin * (y_out / y), map_to));
+}
 float4 grade(float4 col) {
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
@@ -175,6 +207,9 @@ float4 grade(float4 col) {
             float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
+    }
+    if ((flags & 9u) == 9u) {
+        col.rgb = map_highlights(col.rgb);
     }
     return col;
 }
@@ -211,6 +246,15 @@ pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
+/// (swizz) Set while [`record`] draws a copy of the picture that is drawn to the screen again
+/// later (frame generation's picture without the interface): no highlight mapping on it.
+pub(crate) static RAW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (swizz) Whether the HDR highlight mapping draws the picture (it is not copied then).
+pub(crate) fn mapping_active() -> bool {
+    crate::hdr::hdr_active() && crate::hdr::mapping().is_some()
+}
+
 /// Whether a non-zero exposure offset is currently active.
 pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
@@ -228,7 +272,7 @@ pub fn exposure_status() -> String {
 
 /// The root constants: place (4), sides, exposure, paper white, flags, the
 /// warp's 3x3 (rows of four words) and its two tangents.
-const CONSTANTS: usize = 22;
+const CONSTANTS: usize = 24;
 /// (swizz) Frame Warp's constants for the next picture layer drawn ([`record`]).
 static WARP: Mutex<Option<[f32; 11]>> = Mutex::new(None);
 
@@ -562,6 +606,15 @@ pub(crate) fn record(
         constants[5] = exposure_mul.to_bits();
         constants[6] = paper_white.to_bits();
         constants[7] = flags;
+        // (swizz) HDR highlight mapping on the game's picture (not on a copy of it that is
+        // drawn again later, `record_raw`).
+        if hdr && !blend && !RAW.load(Ordering::Relaxed) {
+            if let Some((from, to)) = crate::hdr::mapping() {
+                constants[7] |= 8 | if crate::hdr::per_channel() { 16 } else { 0 };
+                constants[22] = from.to_bits();
+                constants[23] = to.to_bits();
+            }
+        }
         // (swizz) Frame Warp: the picture layer through the turn not shown yet.
         if !blend {
             if let Some(w) = WARP.lock().unwrap_or_else(|e| e.into_inner()).take() {

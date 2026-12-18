@@ -66,6 +66,10 @@ pub(crate) struct HostHeap {
     /// so all 8 recording threads do not serialize on one global mutex.
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// (swizz) Sampler heaps: the filtering setting's epoch their slots were made at
+    /// (`crate::sampler::epoch`); a change unmakes them all, so each is made again with it
+    /// at its next use.
+    sampler_epoch: std::sync::atomic::AtomicU32,
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -523,6 +527,7 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            sampler_epoch: std::sync::atomic::AtomicU32::new(crate::sampler::epoch()),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
@@ -1705,6 +1710,16 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        // (swizz) The filtering setting changed since this sampler heap's slots were made:
+        // every one is made again at its next use.
+        if self.sampler {
+            let epoch = crate::sampler::epoch();
+            if self.sampler_epoch.swap(epoch, std::sync::atomic::Ordering::Relaxed) != epoch {
+                for m in self.made.iter() {
+                    m.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.

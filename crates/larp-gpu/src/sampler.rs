@@ -11,11 +11,22 @@ static FORCED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// Samplers made with it forced.
 static FORCED_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// (swizz) Bumped at each change of the forced anisotropy: sampler heaps make their slots
+/// again when it moves (`crate::descriptor::host::HostHeap`).
+static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The forced anisotropy's epoch ([`EPOCH`]).
+pub(crate) fn epoch() -> u32 {
+    EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Forces anisotropic filtering of `n` (2 to 16; 0 or 1 none) on the smooth
 /// samplers the title makes from now on.
 pub fn set_anisotropy(n: u32) {
     let n = if n >= 2 { n.min(16) } else { 0 };
     if FORCED.swap(n, std::sync::atomic::Ordering::Relaxed) != n {
+        // The heaps' slots made before are made again with it (`epoch`).
+        EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::info!(anisotropy = n, "samplers: anisotropic filtering {}", if n >= 2 { "forced on smooth samplers made from now on" } else { "as the title asks" });
     }
 }
@@ -24,7 +35,7 @@ pub fn set_anisotropy(n: u32) {
 pub fn anisotropy_status() -> String {
     let n = FORCED.load(std::sync::atomic::Ordering::Relaxed);
     let made = FORCED_MADE.load(std::sync::atomic::Ordering::Relaxed);
-    if n >= 2 { format!("{n}x on {made} samplers so far; those made before the change keep theirs until the next start.") } else { "As the game asks.".to_owned() }
+    if n >= 2 { format!("{n}x, on {made} samplers so far (every texture's sampler takes it at its next use).") } else { "As the game asks.".to_owned() }
 }
 
 /// The fields both forms share.

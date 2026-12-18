@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub use menu::remember_launch;
 pub use menu::{BACK, CONFIRM, DOWN, FAVOURITE, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -61,10 +62,15 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
-        self.env
-            .as_ref()
-            .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+        let v = self.env.as_ref().map(|e| e.1).or_else(|| self.running.map(|i| self.def.choices[i].value));
+        // (swizz) Supersampling: the output size this run gives the title, times the factor.
+        if let Target::OutputSize { .. } = self.def.target {
+            let factor = supersample();
+            if factor > 1.0 {
+                return Some(supersampled(v.map_or((3840, 2160), size_of), factor));
+            }
+        }
+        v
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -139,6 +145,19 @@ pub fn refresh() {
     if let Some(s) = guard.as_mut() {
         menu::refresh(s);
     }
+}
+
+/// (swizz) The supersampling factor this run (`supersample`, at start; 1: off), f64 bits.
+static SUPERSAMPLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3FF0_0000_0000_0000);
+
+fn supersample() -> f64 {
+    f64::from_bits(SUPERSAMPLE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `(w, h)` times `factor` on each side, to a multiple of 8 (the title's targets' tiles).
+fn supersampled((w, h): (u32, u32), factor: f64) -> f64 {
+    let side = |n: u32| (((f64::from(n) * factor) / 8.0).round() as u32 * 8).min(16384);
+    size(side(w), side(h))
 }
 
 /// The output size this run gives the title (the environment's, else the
@@ -244,8 +263,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         // A number among the choices' (an `x` after it, a `+` before it), or off.
+        // Supersampling: one of its choices by its text (`2.25x`, the pixel count's factor).
+        Target::Picture(larp_game::settings::Knob::DlssModel) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Picture(larp_game::settings::Knob::Supersample) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::Picture(_) => match text.trim() {
-            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("auto") => Some(0.0),
+            t if t.eq_ignore_ascii_case("on") => Some(1.0),
             t => t
                 .trim_end_matches('x')
                 .trim_start_matches('+')
@@ -302,6 +325,21 @@ fn ours(target: Target, value: Option<f64>) {
                 Knob::LumaSharpen => ask(Fx::Sharpen, v),
                 Knob::Contrast => ask(Fx::Contrast, v),
                 Knob::Warmth => ask(Fx::Warmth, v),
+                Knob::HdrPeak => larp_gpu::hdr::set_peak(value.map(|v| v as f32)),
+                Knob::HdrPaperWhite => larp_gpu::hdr::set_paper_white(value.map(|v| v as f32)),
+                Knob::HdrMapping => larp_gpu::hdr::set_mapping(value.map(|v| v == 1.0)),
+                Knob::HdrWhiteClip => larp_gpu::hdr::set_white_clip(value.map(|v| v as f32)),
+                Knob::HdrPerChannel => larp_gpu::hdr::set_per_channel(value.map(|v| v == 1.0)),
+                Knob::ReflexLimit => larp_gpu::reflex::set_limit(value.map(|v| v == 1.0)),
+                Knob::DlssModel => larp_gpu::dlss::ask_model(value.map(|v| v as u32)),
+                // Read once, at load: the output size is the start's.
+                Knob::Supersample => {
+                    static READ: AtomicBool = AtomicBool::new(false);
+                    if !READ.swap(true, Ordering::Relaxed) {
+                        let f = value.filter(|v| (1.0..=2.0).contains(v)).unwrap_or(1.0);
+                        SUPERSAMPLE.store(f.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
         }
         Target::Field { .. } | Target::OutputSize { .. } => {}
@@ -323,6 +361,23 @@ fn ours_status(target: Target) -> String {
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::Picture(larp_game::settings::Knob::Anisotropy) => larp_gpu::sampler::anisotropy_status(),
+        Target::Picture(
+            larp_game::settings::Knob::HdrPeak
+            | larp_game::settings::Knob::HdrPaperWhite
+            | larp_game::settings::Knob::HdrMapping
+            | larp_game::settings::Knob::HdrWhiteClip
+            | larp_game::settings::Knob::HdrPerChannel,
+        ) => larp_gpu::hdr::mapping_status(),
+        Target::Picture(larp_game::settings::Knob::ReflexLimit) => larp_gpu::reflex::limit_status(),
+        Target::Picture(larp_game::settings::Knob::DlssModel) => larp_gpu::dlss::model_status(),
+        Target::Picture(larp_game::settings::Knob::Supersample) => {
+            let f = supersample();
+            if f > 1.0 {
+                format!("This run draws {:.2} times each side of the Resolution and shrinks it to the window.", f)
+            } else {
+                "Off this run.".to_owned()
+            }
+        }
         Target::Picture(_) => larp_gpu::postfx::status(),
         Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
@@ -494,6 +549,11 @@ pub fn load(path: PathBuf) {
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
+        if supersample() > 1.0
+            && let Some((w, h)) = o.written().map(size_of)
+        {
+            println!("supersample    {:.2}x each side: the title draws at {w}x{h}, shown shrunk to the window", supersample());
+        }
     }
     if let Some(dir) = path.parent() {
         crate::swizz::pages::load(dir);

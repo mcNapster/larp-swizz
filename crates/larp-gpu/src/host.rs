@@ -12939,7 +12939,7 @@ impl Host {
         // game has not shown yet (`crate::framewarp`), not copied.
         let warp = crate::framewarp::warp_for_present(crate::dlssfg::running().is_none());
         crate::planes::set_warp(warp);
-        let whole = own == (width, height) && !centred && !crate::planes::exposure_active() && warp.is_none();
+        let whole = own == (width, height) && !centred && !crate::planes::exposure_active() && warp.is_none() && !crate::planes::mapping_active();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {

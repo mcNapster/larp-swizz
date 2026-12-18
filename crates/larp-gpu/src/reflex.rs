@@ -152,16 +152,42 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
-/// `LARP_REFLEX_LIMIT=1` (on, true, yes): the title's frames are paced by Reflex's frame limiter at
-/// the title's frame-rate cap ([`set_frame_cap`]), as NVIDIA asks for frame generation (its
-/// DLSS-G guide: other limiters "may not work or may produce unexpected results"); the title's
-/// own cap stays. Off unless set.
+/// Reflex's frame limiter (the settings' `reflex_limit`, or `LARP_REFLEX_LIMIT=1`): the title's
+/// frames are paced by it at the title's frame-rate cap ([`set_frame_cap`]), as NVIDIA asks for
+/// frame generation (its DLSS-G guide: other limiters "may not work or may produce unexpected
+/// results"); the title's own cap stays. Under frame generation the title's own cap does not hold
+/// (its frames came 18 to 28 ms apart at a 40 cap, 2026-12-17); with this they came 25.0 ms apart.
+/// 0: as the environment says (off unless set), 1 off, 2 on.
+static LIMIT: AtomicU8 = AtomicU8::new(0);
+
+/// The limiter on or off from the next frame (`None`: as the environment says).
+pub fn set_limit(on: Option<bool>) {
+    LIMIT.store(match on { None => 0, Some(false) => 1, Some(true) => 2 }, Relaxed);
+}
+
 fn limit_asked() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_REFLEX_LIMIT")
-            .is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
-    })
+    static ENV: OnceLock<bool> = OnceLock::new();
+    match LIMIT.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *ENV.get_or_init(|| {
+            std::env::var("LARP_REFLEX_LIMIT")
+                .is_ok_and(|v| ["1", "on", "true", "yes"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+        }),
+    }
+}
+
+/// For the settings menu: the limiter as it stands.
+pub fn limit_status() -> String {
+    let cap = f64::from_bits(CAP.load(Relaxed));
+    if !limit_asked() {
+        "Off: the title paces its own frames.".to_owned()
+    } else if cap <= 0.0 {
+        "On, but no frame-rate cap is set.".to_owned()
+    } else {
+        let shown = shown_each();
+        format!("On: the title held to {cap:.0} frames a second, {:.0} shown.", cap * f64::from(shown))
+    }
 }
 
 /// Microseconds a frame for a cap of `fps` frames a second; 0 (no limit) for none.
@@ -172,9 +198,7 @@ fn limit_of(fps: f64) -> u32 {
 /// The title's frame-rate cap as its settings stand (`larp_hle::settings`, at each apply): with
 /// `LARP_REFLEX_LIMIT`, Reflex's frame limiter at it from the next frame. 0: no cap.
 pub fn set_frame_cap(fps: f64) {
-    if limit_asked() {
-        CAP.store(if fps.is_finite() && fps > 0.0 { fps.to_bits() } else { 0 }, Relaxed);
-    }
+    CAP.store(if fps.is_finite() && fps > 0.0 { fps.to_bits() } else { 0 }, Relaxed);
 }
 
 /// The limit to give: the cap's frame time, divided by the frames shown to each of the title's
@@ -182,6 +206,9 @@ pub fn set_frame_cap(fps: f64) {
 /// presents, the generated ones too, so a 30 fps cap at 3x is 90 shown (30 of the title's);
 /// given as the cap alone it held the title to 10.
 fn wanted_limit() -> u32 {
+    if !limit_asked() {
+        return 0;
+    }
     limit_of(f64::from_bits(CAP.load(Relaxed)) * f64::from(shown_each()))
 }
 

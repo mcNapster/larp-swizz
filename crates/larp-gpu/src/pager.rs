@@ -226,6 +226,119 @@ fn lower_budget() {
     );
 }
 
+/// (swizz) Whether [`raise_budget`] raised the title's pool budget: the clamp of a mip job's
+/// free pages ([`clamp_job_pages`]) applies only then.
+static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the cap of mip jobs' free pages is in place (the layer's hook on the title's
+/// function): without it nothing is raised.
+static CLAMP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The cap's hook is in place (call before the title runs).
+pub fn clamp_ready() {
+    CLAMP_READY.store(true, Relaxed);
+}
+
+/// Whether the pool budget was raised this run.
+pub fn raised() -> bool {
+    RAISED.load(Relaxed)
+}
+
+/// (swizz) A mip job's free bytes as the title passes them to the function that makes the job
+/// (title+0x20cf700, which keeps them as 64 KiB pages in a 32-bit field): at most 0x7FFF pages
+/// (2 GiB) while the pool is raised, as larp-more-better's 12 GB pool does, else as they are.
+/// One job never loads near that much; the cap keeps a raised pool's free count small.
+pub fn clamp_job_pages(free_bytes: i64) -> i64 {
+    const MOST: i64 = 0x7FFF << 16;
+    if raised() && free_bytes > MOST { MOST } else { free_bytes }
+}
+
+/// The card's own memory in bytes (the first hardware adapter's, as DXGI reports it), 0 if
+/// none could be asked.
+fn dedicated_memory() -> u64 {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return 0 };
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            i += 1;
+            let Ok(d) = a.GetDesc1() else { continue };
+            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            return d.DedicatedVideoMemory as u64;
+        }
+    }
+    0
+}
+
+/// (swizz) Our take on larp-more-better's 12 GB streaming pool: on a card with 14 GiB of its own
+/// memory or more, the title's pool budget (sized for a Series X: 6.09 GiB) is raised to the
+/// least of 12 GiB, 60 % of the card's memory and 75 % of the arena the pager hands out from,
+/// and its category budgets with it in the same ratio, so the title keeps more textures resident
+/// and streams less (less pop-in, fewer streaming waits). `LARP_STREAM_POOL`: `auto` (the
+/// default) as said, `off` the title's own, or a size in GiB (4 to 16) on any card. A budget
+/// asked for at launch (`--stream-budget`, [`lower_budget`]) wins: then nothing is raised.
+fn raise_budget(arena: u64) {
+    if ASKED.load(Relaxed) != 0 {
+        return;
+    }
+    if !CLAMP_READY.load(Relaxed) {
+        tracing::info!("streamed memory: the title's pool budget kept (the mip jobs' cap could not be placed)");
+        return;
+    }
+    let mode = std::env::var("LARP_STREAM_POOL").unwrap_or_default().trim().to_ascii_lowercase();
+    const GIB: u64 = 1 << 30;
+    let vram = dedicated_memory();
+    let target = match mode.as_str() {
+        "off" | "0" => return,
+        "" | "auto" => {
+            if vram < 14 * GIB {
+                tracing::info!(vram_mb = vram >> 20, "streamed memory: the title's pool budget kept (a card under 14 GiB; LARP_STREAM_POOL)");
+                return;
+            }
+            (12 * GIB).min(vram * 3 / 5)
+        }
+        n => match n.trim_end_matches("gb").trim_end_matches("gib").trim().parse::<f64>() {
+            Ok(g) if (4.0..=16.0).contains(&g) => (g * GIB as f64) as u64,
+            _ => {
+                tracing::warn!(value = %mode, "streamed memory: LARP_STREAM_POOL not understood (auto, off or 4 to 16 GiB); the title's pool budget kept");
+                return;
+            }
+        },
+    };
+    let target = target.min(arena / 4 * 3) & !0xFFFF;
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image; the pager's init runs and
+    // no hand-out comes before it (as in `lower_budget`).
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if own == 0 || target <= own {
+        tracing::info!(title_mb = own >> 20, target_mb = target >> 20, "streamed memory: the title's pool budget kept (not below the raise)");
+        return;
+    }
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten category budgets, as in `lower_budget`.
+        unsafe {
+            c[0] = at.read_volatile();
+            c[1] = ((u128::from(c[0]) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF;
+            at.write_volatile(c[1]);
+        }
+    }
+    RAISED.store(true, Relaxed);
+    // SAFETY: the title's pool budget, as above.
+    unsafe { (t.budget as *mut u64).write_volatile(target) };
+    tracing::info!(
+        vram_mb = vram >> 20,
+        arena_mb = arena >> 20,
+        "streamed memory: the title's pool budget raised from {} MB to {} MB (LARP_STREAM_POOL), its category budgets in the same ratio; mip jobs' free pages capped at 0x7FFF",
+        own >> 20,
+        target >> 20
+    );
+}
+
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
@@ -235,6 +348,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_budget();
+    raise_budget(len as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),

@@ -1098,7 +1098,38 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             }
         }
     }
+    install_mip_job_clamp(base);
     Ok(())
+}
+
+/// (swizz) The title's function that makes a mip job from the pool's free bytes
+/// (title+0x20cf700; `push rsi; push rdi; sub rsp, 0x28; mov rdi, rcx`), as it was.
+static MIP_JOB_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+const MIP_JOB_AT: usize = 0x20_cf700;
+const MIP_JOB_ENTRY: [u8; 9] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xcf];
+
+/// Its free bytes capped while the pool budget is raised (`larp_gpu::pager::clamp_job_pages`).
+extern "system" fn mip_job_clamped(free_bytes: i64) -> usize {
+    type Make = extern "system" fn(i64) -> usize;
+    // SAFETY: the title's function, displaced by the detour, of this signature.
+    let make = unsafe { std::mem::transmute::<usize, Make>(MIP_JOB_ORIGINAL.load(Ordering::Acquire)) };
+    make(larp_hle::pager::clamp_job_pages(free_bytes))
+}
+
+/// Puts the cap on the mip jobs' free bytes in place: a passthrough unless the pool budget is
+/// raised. Another build's code there is left alone (said).
+fn install_mip_job_clamp(base: usize) {
+    // SAFETY: the entry bytes are compared by the detour before anything is written: whole
+    // instructions with no rip-relative operand, no branch into them; no title code runs yet.
+    match unsafe {
+        larp_loader::detour(base + MIP_JOB_AT, &MIP_JOB_ENTRY, &[], mip_job_clamped as *const () as usize, &MIP_JOB_ORIGINAL)
+    } {
+        Ok(()) => {
+            larp_hle::pager::clamp_ready();
+            tracing::debug!("hook: mip job's free bytes at title+{MIP_JOB_AT:#x} capped while the pool is raised");
+        }
+        Err(e) => tracing::warn!("hook: mip job's free bytes at title+{MIP_JOB_AT:#x} not capped ({e}); the pool budget stays the title's"),
+    }
 }
 
 /// The title's function that calls a render phase, as it was; the offset

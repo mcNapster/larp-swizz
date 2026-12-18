@@ -13,6 +13,7 @@ mod weather;
 mod weather_dynamic;
 mod hair;
 mod pool48;
+mod joinwake;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -232,6 +233,8 @@ fn dpi_aware() {
 }
 
 fn main() -> Result<()> {
+    // (swizz) How it was launched, for F10's Restart game; first, before anything sets a variable.
+    larp_hle::settings::remember_launch();
     agility::choose();
     // First, while no thread of ours exists and before anything reads a
     // `LARP_` switch: the ported guards' defaults for `run` (`defaults.rs`).

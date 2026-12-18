@@ -76,6 +76,23 @@ pub enum Knob {
     LumaSharpen,
     Contrast,
     Warmth,
+    /// HDR: the screen's peak brightness in nits (0 the screen's own).
+    HdrPeak,
+    /// HDR: menus' and the HUD's white in nits.
+    HdrPaperWhite,
+    /// HDR: RenoDX-style highlight mapping (the game to White Clip, ours down to the peak).
+    HdrMapping,
+    /// HDR: the brightest scene level the game keeps with the mapping on.
+    HdrWhiteClip,
+    /// HDR: the mapping per colour channel (1) or by brightness (0).
+    HdrPerChannel,
+    /// Reflex's frame limiter at the frame-rate cap (1) or the title's own pacing (0).
+    ReflexLimit,
+    /// Supersampling: the title's output size times this on each side (1 off), shrunk to the
+    /// window when shown.
+    Supersample,
+    /// The DLSS model (NGX preset number: 11 K, 12 L, 13 M).
+    DlssModel,
 }
 
 impl Target {
@@ -97,6 +114,10 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
+            Target::Picture(Knob::HdrPeak) => Some("auto"),
+            Target::Picture(Knob::HdrPaperWhite) => Some("150"),
+            Target::Picture(Knob::HdrWhiteClip) => Some("4000"),
+            Target::Picture(Knob::DlssModel) => Some("M, or LARP_DLSS_PRESET"),
             Target::Picture(_) => Some("off"),
         }
     }
@@ -293,6 +314,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_RESOLUTION"),
     },
     Setting {
+        key: "dlss_model",
+        page: Page::Picture,
+        label: "DLSS model",
+        about: "Which of NVIDIA's DLSS models anti-aliases and upscales: K (transformer, first generation: steady, a touch soft), L (second generation, made for Ultra Performance), M (second generation, the default: sharpest thin lines and fine detail). Changes at the next frame.",
+        target: Target::Picture(Knob::DlssModel),
+        choices: &[c("K", 11.0), c("L", 12.0), c("M", 13.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "supersample",
+        page: Page::Picture,
+        label: "Supersampling (DSR)",
+        about: "The game draws a bigger picture than the Resolution and shows it shrunk to it, as NVIDIA's DSR does: thin lines, fences and far detail hold together. 1.78x is 1.33 times each side, 2.25x 1.5 times, 4x twice; the card's cost grows about as much (with DLSS, a lower Upscaler mode keeps it down). Takes effect at the next start.",
+        target: Target::Picture(Knob::Supersample),
+        choices: &[c("off", 1.0), c("1.78x", 4.0 / 3.0), c("2.25x", 1.5), c("4x", 2.0)],
+        when: When::Start("the title makes its window and back buffers at its output size once, at start"),
+        env: Some("LARP_SUPERSAMPLE"),
+    },
+    Setting {
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
@@ -444,6 +485,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_REFLEX"),
     },
     Setting {
+        key: "reflex_limit",
+        page: Page::Picture,
+        label: "Reflex frame limiter",
+        about: "Holds the title to the frame-rate cap with NVIDIA Reflex's limiter, as NVIDIA asks for frame generation: the title's own cap does not hold under frame generation, so its frames and the generated ones come unevenly. On, a cap the card always makes (40 with 3x is 120 shown) is the smoothest. NVIDIA cards. Changes at once.",
+        target: Target::Picture(Knob::ReflexLimit),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_REFLEX_LIMIT"),
+    },
+    Setting {
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
@@ -454,10 +505,60 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "hdr_peak",
+        page: Page::Picture,
+        label: "HDR peak brightness",
+        about: "The brightest your screen can show, in nits. Auto takes what Windows reports for the screen. Highlights are rolled down to it at once; the game's own tone mapping takes a new peak at the next start. Set it to your screen's real peak (an OLED is often 600 to 1000, a bright LCD 1000 to 1600).",
+        target: Target::Picture(Knob::HdrPeak),
+        choices: &[c("auto", 0.0), c("400", 400.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0), c("1500", 1500.0), c("2000", 2000.0), c("4000", 4000.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_MAX_NITS"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HUD paper white",
+        about: "How bright the HUD, menus and map are on an HDR screen, in nits (the brightness of their white). 150 is the default; raise it in a bright room, lower it at night. Changes at once.",
+        target: Target::Picture(Knob::HdrPaperWhite),
+        choices: &[c("80", 80.0), c("100", 100.0), c("150", 150.0), c("200", 200.0), c("250", 250.0), c("300", 300.0), c("400", 400.0), c("500", 500.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_mapping",
+        page: Page::Picture,
+        label: "HDR highlight mapping, RenoDX-style (next start)",
+        about: "On: the game tone-maps to White Clip instead of your screen's peak, keeping more highlight detail, and larp rolls the highlights from there down to the peak with the BT.2390 curve (the one HDR TVs and RenoDX use), leaving everything below about three quarters of the peak as the game made it. Off: the game tone-maps to the peak itself, as before.",
+        target: Target::Picture(Knob::HdrMapping),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_MAPPING"),
+    },
+    Setting {
+        key: "hdr_white_clip",
+        page: Page::Picture,
+        label: "HDR white clip (next start)",
+        about: "With HDR highlight mapping on: the brightest scene level, in nits, the game keeps before larp rolls it down to your peak. Higher keeps more detail in the sun, fire and lamps, but squeezes them more. 4000 is a good middle.",
+        target: Target::Picture(Knob::HdrWhiteClip),
+        choices: &[c("1000", 1000.0), c("2000", 2000.0), c("4000", 4000.0), c("10000", 10000.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_WHITE_CLIP"),
+    },
+    Setting {
+        key: "hdr_per_channel",
+        page: Page::Picture,
+        label: "Per-channel tone mapping",
+        about: "With HDR highlight mapping on: on rolls each colour channel down on its own, so the brightest highlights turn toward white as on film; off rolls them by brightness, keeping their colour (a red sunset stays red). Changes at once.",
+        target: Target::Picture(Knob::HdrPerChannel),
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HDR_PER_CHANNEL"),
+    },
+    Setting {
         key: "anisotropy",
         page: Page::Picture,
-        label: "Texture filtering (next start)",
-        about: "Anisotropic filtering on every texture the game filters smoothly: roads, floors and walls seen at a slant stay sharp further away. The game asks for less on most of them. Samplers are made as the game loads, so a change shows fully at the next start. Costs next to nothing on a recent card.",
+        label: "Texture filtering",
+        about: "Anisotropic filtering on every texture the game filters smoothly: roads, floors and walls seen at a slant stay sharp further away. The game asks for less on most of them. A change applies at once. Costs next to nothing on a recent card.",
         target: Target::Picture(Knob::Anisotropy),
         choices: &[c("off", 0.0), c("2x", 2.0), c("4x", 4.0), c("8x", 8.0), c("16x", 16.0)],
         when: When::Now,
@@ -633,7 +734,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("deepsurface_quality", "Deep surface quality", "Quality of deep surfaces (snow, mud, sand that deforms).", 0x508, Kind::I32, QUALITY, When::Reset),
     untested("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", 0x50c, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("fur_display_quality", "Fur display quality", "Quality of fur.", 0x514, Kind::I32, QUALITY, When::Now),
-    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("0.8", 0.8), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
     untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
@@ -690,5 +791,5 @@ pub const SETTINGS: &[Setting] = &[
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
-    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1.5", -1.5), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];

@@ -1144,7 +1144,7 @@ impl Presenting {
             Shown::Generated(i) => (i as f64 + 1.0) / (generated_each() as f64 + 1.0),
         });
         crate::planes::set_warp(warp);
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size && !centred && warp.is_none();
+        let whole = [pictures.made_for.0, pictures.made_for.1] == size && !centred && warp.is_none() && !crate::planes::mapping_active();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, |list| {
@@ -1828,7 +1828,9 @@ fn streamline_frame(
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    crate::planes::RAW.store(true, Relaxed);
                     crate::planes::record(host, list, kept, window, format, &shown.texture, format, false, None);
+                    crate::planes::RAW.store(false, Relaxed);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {

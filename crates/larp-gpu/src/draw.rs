@@ -1653,6 +1653,12 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// (swizz) The watched ranges of [`Picks::by_watch`] in order, those of up to
+    /// [`NEAR_WATCH`] bytes by where they begin and the longer ones apart: a pass finds those
+    /// a change meets near the change, not by a look at every watched range (some 70,000 a
+    /// frame, nearly all apart from the few changes: 2.9 ms a frame).
+    ordered: std::collections::BTreeSet<(u64, u64)>,
+    long: std::collections::BTreeSet<(u64, u64)>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1699,6 +1705,7 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.unwatch(was.watch);
             }
         }
         Some(was)
@@ -1718,8 +1725,41 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watched = self.by_watch.entry(picked.watch).or_default();
+        if watched.is_empty() {
+            let w = picked.watch;
+            if w.1.saturating_sub(w.0) <= NEAR_WATCH { self.ordered.insert(w) } else { self.long.insert(w) };
+        }
+        watched.insert(slot);
         self.slots.insert(slot, picked);
+    }
+
+    fn unwatch(&mut self, w: (u64, u64)) {
+        if w.1.saturating_sub(w.0) <= NEAR_WATCH {
+            self.ordered.remove(&w);
+        } else {
+            self.long.remove(&w);
+        }
+    }
+
+    /// The watched ranges that meet one of `changes` (joined: apart and in order), each once
+    /// or more: those of up to [`NEAR_WATCH`] bytes by where they begin, the longer ones
+    /// each looked at.
+    fn met(&self, changes: &[(u64, u64)], mut found: impl FnMut((u64, u64))) {
+        for &(start, end) in changes {
+            // A range that meets [start, end) and is at most NEAR_WATCH long begins after
+            // start - NEAR_WATCH and before end.
+            for &w in self.ordered.range((start.saturating_sub(NEAR_WATCH), 0)..(end, 0)) {
+                if w.0 < end && start < w.1 {
+                    found(w);
+                }
+            }
+        }
+        for &w in &self.long {
+            if meets(changes, w) {
+                found(w);
+            }
+        }
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -1789,6 +1829,9 @@ mod joined_in_place_tests {
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
+/// (swizz) Watched ranges up to this long are found by where they begin ([`Picks::met`]).
+const NEAR_WATCH: u64 = 1 << 20;
+
 fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // The first that ends past `start`: they are apart, so in order by
     // their ends too.
@@ -3630,8 +3673,10 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
+                    let mut met = Vec::new();
+                    picks.met(&changes, |w| met.push(w));
+                    for w in met {
+                        if let Some(at) = picks.by_watch.get(&w) {
                             slots.extend(at.iter().copied());
                         }
                     }
@@ -7386,4 +7431,48 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
         .as_mut()
         .and_then(|kept| kept.remove(&(std::ptr::from_ref(host) as usize)));
     drop(gone);
+}
+
+#[cfg(test)]
+mod met_tests {
+    use super::{NEAR_WATCH, Picks, joined, meets};
+
+    /// (swizz) `Picks::met` finds exactly the watched ranges the old look at every one found.
+    #[test]
+    fn met_finds_what_a_look_at_every_range_finds() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let mut p = Picks::default();
+            let mut all = Vec::new();
+            for _ in 0..300 {
+                let start = next() % (64 << 20);
+                let len = match next() % 10 {
+                    0 => NEAR_WATCH + next() % (8 << 20),
+                    1 => NEAR_WATCH,
+                    _ => 1 + next() % 4096,
+                };
+                let w = (start, start + len);
+                if w.1 - w.0 <= NEAR_WATCH { p.ordered.insert(w) } else { p.long.insert(w) };
+                all.push(w);
+            }
+            let changes = joined((0..1 + next() % 6).map(|_| {
+                let s = next() % (64 << 20);
+                (s, s + 1 + next() % 65536)
+            }).collect());
+            let mut found = Vec::new();
+            p.met(&changes, |w| found.push(w));
+            found.sort_unstable();
+            found.dedup();
+            let mut want: Vec<_> = all.into_iter().filter(|&w| meets(&changes, w)).collect();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(found, want);
+        }
+    }
 }

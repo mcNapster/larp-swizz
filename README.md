@@ -1,6 +1,6 @@
 # Larp Swizz
 
-**Version 1.5** (2026-12-17). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
+**Version 1.6** (2026-12-18). Larp Swizz is CNF's larp with swizz's fixes for stutter, hitches,
 shadows, audio and NVIDIA cards, plus fixes ported from many other larp forks (see Credits at the
 bottom). A Frankenstein build, and proud of it. `SWIZZ.md` lists every change, `docs/SWITCHES.md`
 the `LARP_*` switches.
@@ -48,6 +48,53 @@ says what the setting under the mouse does. Its settings are in `LarpSwizz.ini` 
 - **About:** what this build is, and credits to everyone whose work is in it.
 
 The last three runs' logs are kept: `logs\play.log`, then `play.log.1` to `play.log.3`.
+
+## What's new in 1.6
+
+**Smoother frame generation**
+- New **Reflex frame limiter** row (F10 > Picture, and the launcher). With frame generation on, the
+  game's own frame-rate cap does not hold: at a 40 cap its frames still came 18 to 28 ms apart, so
+  the generated frames between them were spaced unevenly. With the limiter on they came a steady
+  25.0 ms apart. For the smoothest picture pick a cap your card always reaches, for example 40 with
+  3x frame generation (120 shown) on a 120 Hz or faster screen.
+
+**Sharper picture options**
+- **Supersampling (DSR)**: off, 1.78x, 2.25x or 4x, the same steps as NVIDIA's DSR. The game draws
+  a bigger picture than your Resolution and shows it shrunk to it, so thin lines, car liveries,
+  fences and far detail hold together. It costs about as much as the bigger picture; with DLSS, a
+  lower Upscaler mode keeps it down. 3440x1440 with 2.25x and DLSS Performance is a good mix on a
+  strong card. Takes effect at the next start.
+- **DLSS model**: K, L or M (default M). M is the sharpest on thin lines, K a little softer and
+  steadier. Changes live.
+- Tip: **Upscaler sharpening** at 1 makes thin lines jagged and edgy. Keep it off or at 0.2 to 0.3,
+  and use **Detail sharpening** (Picture page) at 0.25 if you want more bite.
+- Tip: **Vehicle detail bias** and **Texture level bias** are sharper below 0 (-1), blurrier above.
+
+**HDR settings** (F10 > Picture, and the launcher's Play page)
+- Peak brightness, HUD paper white (live), RenoDX-style highlight mapping, white clip, and per-channel
+  or by-brightness tone mapping.
+
+**F10 > System**
+- **Restart game**: closes the game and starts it again as it was launched, for the settings that
+  take effect at the next start. Shaders come from the cache, so it is about as quick as a normal
+  start.
+- **Save profile / Load profile**: three slots of your own, the console presets (Series X / PS5,
+  PS5 Pro, Series S, from the datamined per-console settings) and **Swizz**: my own settings. Loading
+  Swizz keeps your resolution, your HDR screen's brightness and the card-specific options.
+- Texture filtering and HDR peak brightness now change live.
+
+**Faster**
+- A per-frame pass over about 70,000 watched memory ranges now looks only near each change: its
+  gathering went from 2.9 ms to 0.05 ms of CPU a frame.
+- Cards with 14 GB or more get a bigger texture streaming pool (up to 12 GB, after larp-more-better's
+  12 GB pool); `LARP_STREAM_POOL=off` keeps the game's own.
+
+**Settings notes**
+- **Ray-traced local shadows** (lamp shadows): with it on, cars and people cast no shadows under street
+  lamps at night. Keep it **off** for now (the Swizz preset does); the lamps then use the game's
+  ordinary shadow maps and everything is grounded again.
+- Async compute was measured again and is still much slower here (47 fps against 55 to 57), so it
+  stays off.
 
 ## What's new in 1.5
 
@@ -279,20 +326,21 @@ a starting point for a strong PC, not a rule.
 - Swizz: Developer Mode on, Kerosene on, bind-fast on, hitch logger on, weather fix on, particle mask
   on (show off), shader preparation on.
 
-**Graphics (settings.ini)**
-- Frame rate 60, upscaler `dlss-rr`, upscaler mode balanced, sharpening 1, manual mip bias -0.5.
+**Graphics** (F10 > System > Load profile > Swizz loads all of this)
+- Resolution 5120x2160 or 3440x1440, frame rate 60, upscaler DLSS (model M) at Quality, upscaler
+  sharpening off.
 - Frame generation 3x with `skodar`, `dlss_mfg_unlock = on`, Reflex boost.
-- Texture detail full, textures, lighting, volumetrics, particles, tessellation, subsurface scattering,
-  decals, POM, hair, fur, timecycle and every max-texture option at ultra.
-- Shadows (directional, local, soft, grass), global illumination, reflections, mirrors and water at
-  high.
-- Soft shadows ultra, ray-traced local shadows high, ray-traced LOD light shadows off, ray-traced
-  dynamic shadows off.
-- Exposure +0.5, motion blur on (limit 4), VRS off, map MSAA on.
+- Exposure +1.0, vibrance +0.3, warm +0.25, contrast +0.05, gamma 14, motion blur on (limit 4).
+- Texture detail full; textures, lighting, volumetrics, particles, reflections, tessellation,
+  subsurface scattering, decals, POM, hair, fur, timecycle and every max-texture option at ultra.
+- Shadows (directional, local, see-through, grass) high, soft shadows ultra, global illumination,
+  mirrors and water high; ray-traced sun shadows medium, ray-traced local, LOD-light and moving
+  shadows off; draw distance 1.5.
 
 ## Known issues
 
 - Heavy fire and smoke still costs a lot of frame rate (see above).
+- Ray-traced local (lamp) shadows leave cars and people without shadows at night; keep them off.
 - Grass facing the sun at sunset has a bright white sheen. It is there with every replacement shader
   off and comes from the game's lighting of the grass; it may be the game's own look.
 - Alt-tabbing back into the game can freeze it for up to a second as the window gets focus again.
